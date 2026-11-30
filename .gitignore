@@ -1,0 +1,11 @@
+/.venv/
+/周报运行/
+/99-交接/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db
+*.log
+*.html
+.env
+.env.*

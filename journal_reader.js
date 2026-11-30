@@ -1,0 +1,600 @@
+if (document.querySelector('[data-follow-collection]')) {
+  window.setTimeout(() => window.location.reload(), 3000);
+}
+
+const articleGroups = ['period', 'index', 'pending', 'rss'];
+
+function linkedEntry(match) {
+  if (!match) return null;
+  return document.getElementById(match[0].slice(1))
+    || articleGroups.map(group => document.getElementById(match[1] + group + '-' + match[2])).find(Boolean);
+}
+
+function linkedArticle() {
+  return linkedEntry(/^#(article-)(?:period|index|pending|rss)-([a-f0-9]{24})$/.exec(window.location.hash));
+}
+
+function linkedResult() {
+  return linkedEntry(/^#(result-[a-z][a-z0-9-]{0,39}-article-)(?:period|index|pending|rss)-([a-f0-9]{24})$/
+    .exec(window.location.hash));
+}
+
+function openLinkedSection() {
+  const hash = window.location.hash;
+  document.querySelector('.reader-link-note')?.remove();
+  document.querySelector('[data-link-target]')?.removeAttribute('data-link-target');
+  if (hash === '#audit') {
+    const audit = document.querySelector('details#audit');
+    if (audit) audit.open = true;
+  } else if (hash.startsWith('#result-')) {
+    const result = linkedResult();
+    if (result?.dataset.readingStatus === 'hidden') return;
+    const target = result || document.getElementById('journal-search-results');
+    if (result) result.setAttribute('data-link-target', '');
+    if (target) requestAnimationFrame(() => target.scrollIntoView({block:'start'}));
+  } else if (/^#article-(?:period|index|pending|rss)-[a-f0-9]{24}$/.test(hash)) {
+    const article = linkedArticle();
+    if (!article) {
+      const header = document.querySelector('.journal-main > .issue-head');
+      if (!header) return;
+      const note = document.createElement('p');
+      note.className = 'reader-link-note empty-section';
+      note.setAttribute('role', 'status');
+      note.lang = 'zh-CN';
+      note.translate = false;
+      note.textContent = '当前页面找不到链接指向的文章。可以调整日期范围，或返回搜索结果重新定位。';
+      header.after(note);
+      return;
+    }
+    if (article.dataset.readingStatus === 'hidden') return;
+    const panel = article.closest('.article-supplement');
+    if (panel) panel.open = true;
+    article.setAttribute('data-link-target', '');
+    requestAnimationFrame(() => article.scrollIntoView({block:'start'}));
+  }
+}
+openLinkedSection();
+window.addEventListener('hashchange', openLinkedSection);
+
+(() => {
+  const token = document.querySelector('meta[name="reading-token"]')?.content;
+  if (!token) return;
+  const main = document.querySelector('main');
+  const shelf = main.hasAttribute('data-reading-view');
+  const cards = Array.from(main.querySelectorAll('[data-reading-record]'), node => ({
+    node, record: JSON.parse(node.dataset.readingRecord)
+  }));
+  const changeKey = 'journal-reading-change';
+  const undoKey = 'journal-reading-undo';
+  const toast = document.createElement('div');
+  toast.className = 'reading-toast';
+  toast.lang = 'zh-CN';
+  toast.translate = false;
+  toast.hidden = true;
+  const message = document.createElement('span');
+  message.setAttribute('role', 'status');
+  const undo = document.createElement('button');
+  undo.type = 'button';
+  undo.textContent = '撤销';
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.setAttribute('aria-label', '关闭标记提示');
+  dismiss.textContent = '×';
+  dismiss.addEventListener('click', () => { toast.hidden = true; });
+  toast.append(message, undo, dismiss);
+  document.body.append(toast);
+  let reversal = null;
+  let busy = false;
+  function notify(text, action = null) {
+    reversal = action;
+    toast.hidden = false;
+    message.textContent = text;
+    undo.hidden = !action;
+  }
+
+  const searchResults = main.querySelector('#journal-search-results');
+  const anchor = searchResults || main.querySelector('.journal-section');
+  let hint;
+  if (anchor && cards.length) {
+    hint = document.createElement('p');
+    hint.className = 'reading-hidden-note';
+    hint.lang = 'zh-CN';
+    hint.translate = false;
+    if (searchResults) searchResults.querySelector('.journal-search-summary').after(hint);
+    else anchor.before(hint);
+  }
+  function hiddenDestination() {
+    const node = searchResults ? linkedResult() : linkedArticle();
+    return cards.find(card => card.node === node && node.dataset.readingStatus === 'hidden');
+  }
+  function updateCounts() {
+    const hidden = cards.filter(card => card.node.dataset.readingStatus === 'hidden').length;
+    if (hint) {
+      hint.hidden = !hidden;
+      if (hidden) {
+        const link = document.createElement('a');
+        link.href = '/reading-list?view=hidden';
+        link.textContent = '查看已隐藏';
+        const allMatchesHidden = searchResults && hidden === cards.length;
+        hint.replaceChildren(allMatchesHidden ? '命中的 ' + hidden + ' 条记录均已隐藏。 ' :
+          '当前页已隐藏 ' + hidden + ' 条。 ', link);
+        const target = hiddenDestination();
+        if (target) {
+          const restore = document.createElement('button');
+          restore.type = 'button';
+          restore.className = 'manage-button manage-secondary';
+          restore.textContent = '恢复这篇文章';
+          restore.addEventListener('click', async () => {
+            if (await changeMark(target.record, 'hidden', '', false)) {
+              openLinkedSection();
+              if (searchResults) target.node.scrollIntoView({block: 'start'});
+              target.node.querySelector('h3 a, h3, :scope > a')?.focus({preventScroll: true});
+            }
+          });
+          hint.prepend('链接指向一篇已隐藏的文章。 ', restore, ' ');
+        }
+      }
+    }
+    if (searchResults && cards.length) {
+      const groups = new Map([['期内文章', 0], ['索引日期待核', 0], ['发表日期待核', 0], ['RSS 候选', 0]]);
+      for (const {node} of cards) {
+        const tag = node.querySelector('.result-group');
+        if (tag && node.dataset.readingStatus !== 'hidden') groups.set(tag.textContent, (groups.get(tag.textContent) || 0) + 1);
+      }
+      searchResults.querySelector('.journal-search-summary').textContent = [...groups]
+        .filter(([group, n]) => group === '期内文章' || n)
+        .map(([group, n]) => group + ' ' + n + (group === '期内文章' ? ' 篇' : ' 条')).join(' · ');
+    }
+    document.dispatchEvent(new Event('reading-mark-change'));
+  }
+  function paint(card) {
+    const state = card.node.dataset.readingStatus;
+    card.save.textContent = state === 'saved' ? '已标记待精读' : '待精读';
+    card.save.setAttribute('aria-pressed', String(state === 'saved'));
+    card.save.title = state === 'saved' ? '取消待精读标记' : '将文章加入待精读清单';
+    card.hide.textContent = state === 'hidden' ? '恢复显示' : '不感兴趣';
+  }
+  function apply(change) {
+    for (const card of cards) {
+      if (card.record.journal === change.journal && card.record.key === change.key) {
+        card.node.dataset.readingStatus = change.status;
+        paint(card);
+      }
+    }
+    updateCounts();
+  }
+  async function changeMark(record, previous, status, offerUndo) {
+    if (busy) return;
+    busy = true;
+    main.setAttribute('data-mark-busy', '');
+    try {
+      const response = await fetch('/reading-mark', {method: 'POST',
+        body: new URLSearchParams({token, previous, status, record: JSON.stringify(record)})});
+      if (!response.ok) {
+        const error = response.status === 409 || response.status === 403 ?
+          '页面状态已更新，请刷新后再操作。' : '标记未能保存，请稍后重试。';
+        notify(error);
+        return;
+      }
+      const change = {journal: record.journal, key: record.key, status, stamp: Date.now()};
+      try { localStorage.setItem(changeKey, JSON.stringify(change)); } catch {}
+      const action = offerUndo ? {record, previous: status, status: previous} : null;
+      if (shelf) {
+        if (action) {
+          try { sessionStorage.setItem(undoKey, JSON.stringify(action)); } catch {}
+        }
+        location.reload();
+        return;
+      }
+      apply(change);
+      notify(status === 'hidden' ? '文章已隐藏' : status === 'saved' ? '已加入待精读清单' :
+        previous === 'hidden' ? '文章已恢复显示' : '已取消待精读', action);
+      if (action) undo.focus({preventScroll: true});
+      return true;
+    } catch {
+      notify('未收到保存确认，请刷新核对后重试。');
+    } finally {
+      busy = false;
+      main.removeAttribute('data-mark-busy');
+    }
+  }
+  undo.addEventListener('click', () => {
+    if (reversal) changeMark(reversal.record, reversal.previous, reversal.status, false);
+  });
+  for (const card of cards) {
+    const bar = document.createElement('div');
+    bar.className = 'reading-actions';
+    bar.lang = 'zh-CN';
+    bar.translate = false;
+    card.save = document.createElement('button');
+    card.hide = document.createElement('button');
+    for (const button of [card.save, card.hide]) {
+      button.type = 'button';
+      bar.append(button);
+      button.addEventListener('click', () => {
+        const previous = card.node.dataset.readingStatus;
+        const status = button === card.save ? (previous === 'saved' ? '' : 'saved') : (previous === 'hidden' ? '' : 'hidden');
+        const abstract = card.node.querySelector('details .abstract');
+        const record = {...card.record, abstract: abstract?.textContent || '',
+          abstract_label: abstract?.closest('details')?.querySelector('summary')?.textContent || ''};
+        changeMark(record, previous, status, status === 'hidden');
+      });
+    }
+    card.node.append(bar);
+    paint(card);
+  }
+  updateCounts();
+  function showHiddenDestination() {
+    if (hint && hiddenDestination()) requestAnimationFrame(() => hint.scrollIntoView({block: 'center'}));
+  }
+  showHiddenDestination();
+  window.addEventListener('hashchange', () => {
+    updateCounts();
+    showHiddenDestination();
+  });
+  if (shelf) {
+    try {
+      const prior = sessionStorage.getItem(undoKey);
+      sessionStorage.removeItem(undoKey);
+      if (prior) notify('文章已隐藏', JSON.parse(prior));
+    } catch {}
+  }
+  window.addEventListener('storage', event => {
+    if (event.key !== changeKey || !event.newValue) return;
+    if (shelf) location.reload();
+    else apply(JSON.parse(event.newValue));
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+})();
+
+(() => {
+  const tools = document.querySelector('#article-tools');
+  if (!tools) return;
+
+  const search = tools.querySelector('#article-search');
+  const hasAbstract = tools.querySelector('#article-has-abstract');
+  const accessFilter = tools.querySelector('#article-access-filter');
+  const titlesButton = tools.querySelector('#article-titles');
+  const expandButton = tools.querySelector('#article-expand');
+  const summary = tools.querySelector('#article-summary');
+  const empty = tools.querySelector('#article-no-results');
+  const section = tools.closest('main').querySelector('[data-period-articles]');
+  const normalize = value => value.normalize('NFKC').toLowerCase();
+  const groups = [{ root:section, label:'期内文章', unit:'篇' }];
+  for (const panel of section.querySelectorAll('details[data-search-group]')) {
+    const caption = panel.querySelector(':scope > summary');
+    groups.push({ root:panel, panel, label:panel.dataset.searchGroup, unit:'条',
+      caption, originalCaption:caption.textContent });
+  }
+  const articles = groups.flatMap(group => {
+    group.records = Array.from(group.root.querySelectorAll(':scope > .article-list > article'), article => {
+      const title = article.querySelector('h3');
+      const abstract = article.querySelector('details:has(.abstract)');
+      const full = article.dataset.fullAbstract === 'true'
+        || (article.dataset.fullAbstract === undefined && !!abstract
+            && abstract.dataset.abstractKind !== 'snippet' && !abstract.textContent.includes('RSS 简介'));
+      const fields = [title?.textContent || '', article.querySelector('.authors')?.textContent || '', article.dataset.doi || ''];
+      const accessStatus = article.querySelector('[data-access-status]')?.dataset.accessStatus || '';
+      return { article, title, abstract, full, words: normalize(fields.join(' ')), accessStatus, group };
+    });
+    return group.records;
+  });
+
+  let titlesOnly = false;
+  let filtering = false;
+  tools.querySelector('#oa-filter-label').hidden = !articles.some(record => record.accessStatus);
+  const openAccess = new Set(['publisher', 'diamond', 'gold', 'hybrid', 'green']);
+  function matchesAccess(status, filter) {
+    if (filter === 'oa') return openAccess.has(status);
+    if (filter === 'pending') return status === 'unknown' || status === 'open';
+    return !filter || filter === status;
+  }
+
+  function visibleAbstracts() {
+    return articles.filter(({article, abstract, group}) => !article.hidden && abstract
+      && (!group.panel || (group.panel.open && !group.panel.hidden))).map(({abstract}) => abstract);
+  }
+
+  function updateExpand() {
+    const abstracts = visibleAbstracts();
+    const allOpen = !titlesOnly && abstracts.length > 0 && abstracts.every(abstract => abstract.open);
+    expandButton.disabled = titlesOnly || !abstracts.length;
+    expandButton.setAttribute('aria-pressed', String(allOpen));
+    expandButton.textContent = allOpen ? '折叠全部摘要' : '展开全部摘要';
+  }
+
+  function refresh() {
+    const terms = normalize(search.value)
+      .replace(/(^|\s)(?:https?:\/\/)?(?:dx\.)?doi\.org\/(10\.\d{4,9}(?:\/|%2f)[^\s?#]+)(?:[?#]\S*)?/g,
+        (_link, space, path) => {
+          try { return space + decodeURIComponent(path).toLowerCase(); }
+          catch { return space + path; }
+        })
+      .replace(/(^|\s)doi:\s*(?=10\.\d{4,9}\/)/g, '$1')
+      .split(/\s+/).filter(Boolean);
+    const access = accessFilter.value;
+    const active = terms.length > 0 || hasAbstract.checked || Boolean(access);
+    let hiddenMatches = 0;
+    for (const group of groups) {
+      group.hits = 0;
+      for (const record of group.records) {
+        const words = record.words + ' ' + normalize(record.title?.textContent || '');
+        const matches = (!hasAbstract.checked || record.full) && matchesAccess(record.accessStatus, access)
+          && terms.every(term => words.includes(term));
+        const hidden = record.article.dataset.readingStatus === 'hidden';
+        record.article.hidden = !matches || hidden;
+        if (matches && hidden) hiddenMatches += 1;
+        if (matches && !hidden) group.hits += 1;
+      }
+      if (!group.panel) continue;
+      if (active && !filtering) group.wasOpen = group.panel.open;
+      if (active || filtering) group.panel.open = active ? group.hits > 0 : group.wasOpen;
+      const hidden = group.records.filter(record => record.article.dataset.readingStatus === 'hidden').length;
+      group.panel.hidden = !group.hits && (active || hidden > 0);
+      group.caption.textContent = group.originalCaption + (active ? ' · 命中 ' + group.hits + ' 条' :
+        hidden ? ' · 已隐藏 ' + hidden + ' 条' : '');
+    }
+    filtering = active;
+    const primary = groups[0];
+    const supplemental = groups.slice(1).filter(group => active && group.hits);
+    const parts = [terms.length ? '期内文章 ' + primary.hits + ' 篇' :
+      '显示 ' + primary.hits + ' / ' + primary.records.length + ' 篇'];
+    for (const group of supplemental) parts.push(group.label + ' ' + group.hits + ' ' + group.unit);
+    summary.textContent = parts.join(' · ');
+    if (empty) {
+      empty.hidden = !active || groups.some(group => group.hits);
+      empty.textContent = hiddenMatches ? '符合当前筛选的文章已隐藏，可从「查看已隐藏」恢复。' :
+        '没有符合当前筛选的文章。请调整关键词、摘要或开放获取筛选。';
+    }
+    section.classList.toggle('titles-only', titlesOnly);
+    titlesButton.setAttribute('aria-pressed', String(titlesOnly));
+    titlesButton.textContent = titlesOnly ? '显示作者与摘要' : '只看题名';
+    updateExpand();
+  }
+
+  tools.querySelector('form').addEventListener('submit', event => event.preventDefault());
+  search.addEventListener('input', refresh);
+  document.addEventListener('reading-mark-change', refresh);
+  hasAbstract.addEventListener('change', refresh);
+  accessFilter.addEventListener('change', refresh);
+  titlesButton.addEventListener('click', () => {
+    titlesOnly = !titlesOnly;
+    refresh();
+  });
+  expandButton.addEventListener('click', () => {
+    if (expandButton.disabled) return;
+    const open = expandButton.getAttribute('aria-pressed') !== 'true';
+    for (const abstract of visibleAbstracts()) abstract.open = open;
+    updateExpand();
+  });
+  const titleChanges = new MutationObserver(() => {
+    if (search.value) refresh();
+  });
+  for (const {title, abstract} of articles) {
+    if (title) titleChanges.observe(title, {childList: true, characterData: true, subtree: true});
+    if (abstract) abstract.addEventListener('toggle', updateExpand);
+  }
+  for (const group of groups) {
+    if (group.panel) group.panel.addEventListener('toggle', updateExpand);
+  }
+  window.addEventListener('pageshow', () => window.setTimeout(refresh, 0));
+  tools.hidden = false;
+  refresh();
+})();
+
+(() => {
+  const form = document.querySelector('#collect-now form');
+  if (!form) return;
+  const journal = form.elements.namedItem('journal');
+  const days = form.elements.namedItem('days');
+  const submit = form.querySelector('[type="submit"]');
+  const unavailable = document.querySelector('[data-collection-unavailable]');
+  const initial = control => (control.querySelector('option[selected]') || control.options[0]).value;
+  function refresh() {
+    submit.disabled = !journal.value;
+    submit.textContent = journal.value
+      ? '采集 ' + journal.selectedOptions[0].textContent + ' · 最近 ' + days.value + ' 天'
+      : '请选择采集对象';
+    if (unavailable) unavailable.hidden = Boolean(journal.value);
+  }
+  form.addEventListener('change', refresh);
+  window.addEventListener('pageshow', event => {
+    window.setTimeout(() => {
+      if (!event.persisted && (journal.value !== initial(journal) || days.value !== initial(days))) {
+        form.closest('details').open = true;
+      }
+      refresh();
+    }, 0);
+  });
+  refresh();
+})();
+
+(() => {
+  const root = document.querySelector('#watch-ordering');
+  const form = root?.querySelector('#watch-order-form');
+  if (!form) return;
+
+  const list = root.querySelector('#journal-watchlist');
+  const toggle = root.querySelector('#watch-order-toggle');
+  const submit = form.querySelector('[type="submit"]');
+  const cancel = form.querySelector('#watch-order-cancel');
+  const feedback = form.querySelector('#watch-order-feedback');
+  const notice = root.querySelector('#watch-order-notice');
+  const field = form.elements.namedItem('order');
+  const revision = form.elements.namedItem('revision').value;
+  const draftKey = 'journal-watch-order-draft';
+  const rows = () => Array.from(list.children);
+  const original = rows();
+  const originalOrder = field.value;
+  let editing = false;
+  let dragged = null;
+  let target = null;
+  let after = false;
+
+  function persistDraft(dirty) {
+    try {
+      if (dirty) sessionStorage.setItem(draftKey, JSON.stringify({revision, order: field.value}));
+      else sessionStorage.removeItem(draftKey);
+    } catch {}
+  }
+
+  function restoreDraft() {
+    let order;
+    try {
+      const draft = JSON.parse(sessionStorage.getItem(draftKey));
+      if (draft?.revision === revision && typeof draft.order === 'string') order = draft.order.split(',');
+    } catch {}
+    const byKey = new Map(original.map(row => [row.dataset.watchKey, row]));
+    if (!order || order.length !== original.length || new Set(order).size !== order.length
+        || !order.every(key => byKey.has(key))) return false;
+    list.append(...order.map(key => byKey.get(key)));
+    return true;
+  }
+
+  function clearTarget() {
+    if (target) delete target.dataset.dropSide;
+    target = null;
+  }
+
+  function refresh() {
+    const order = rows();
+    field.value = order.map(row => row.dataset.watchKey).join(',');
+    const dirty = field.value !== originalOrder;
+    submit.disabled = !dirty;
+    if (notice) notice.hidden = dirty;
+    persistDraft(dirty);
+    order.forEach((row, index) => {
+      row.querySelector('.manage-actions').hidden = editing;
+      row.querySelector('.watch-order-controls').hidden = !editing;
+      const position = row.querySelector('.watch-order-position');
+      if (position) position.value = index + 1;
+      row.querySelector('[data-offset="-1"]').disabled = index === 0;
+      row.querySelector('[data-offset="1"]').disabled = index === order.length - 1;
+    });
+  }
+
+  function announce(row) {
+    const title = row.querySelector('h3 > span').textContent;
+    feedback.textContent = submit.disabled ? '已恢复原顺序。'
+      : title + ' 已移到第 ' + (rows().indexOf(row) + 1) + ' 位。顺序待保存。';
+  }
+
+  function showEditor(open) {
+    editing = open;
+    root.toggleAttribute('data-order-editing', open);
+    form.hidden = !open;
+    toggle.hidden = open;
+    toggle.setAttribute('aria-expanded', String(open));
+    refresh();
+    feedback.textContent = submit.disabled ? '' : '顺序待保存。';
+  }
+
+  toggle.addEventListener('click', () => {
+    showEditor(true);
+    const position = list.querySelector('.watch-order-position');
+    if (position) {
+      position.focus({ preventScroll: true });
+      position.select();
+    }
+  });
+  cancel.addEventListener('click', () => {
+    list.append(...original);
+    showEditor(false);
+    toggle.focus({ preventScroll: true });
+  });
+
+  function applyPosition(input) {
+    const order = rows();
+    const row = input.closest('[data-watch-key]');
+    const previous = order.indexOf(row) + 1;
+    const text = input.value.normalize('NFKC').trim();
+    const position = Number(text);
+    if (!/^[0-9]+$/.test(text) || position < 1 || position > order.length) {
+      input.value = previous;
+      feedback.textContent = '请输入 1 到 ' + order.length + ' 之间的整数。';
+      return;
+    }
+    input.value = position;
+    if (position === previous) return;
+    list.insertBefore(row, order[position > previous ? position : position - 1] || null);
+    refresh();
+    announce(row);
+  }
+
+  list.addEventListener('keydown', event => {
+    const input = event.target.closest('.watch-order-position');
+    if (!editing || !input || event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    applyPosition(input);
+    input.focus({ preventScroll: true });
+    input.select();
+  });
+  list.addEventListener('change', event => {
+    const input = event.target.closest('.watch-order-position');
+    if (editing && input) applyPosition(input);
+  });
+
+  list.addEventListener('click', event => {
+    const button = event.target.closest('button[data-offset]');
+    if (!editing || !button || button.disabled) return;
+    const row = button.closest('[data-watch-key]');
+    const before = button.dataset.offset === '-1';
+    const neighbor = before ? row.previousElementSibling : row.nextElementSibling;
+    list.insertBefore(row, before ? neighbor : neighbor.nextElementSibling);
+    refresh();
+    announce(row);
+    (button.disabled ? row.querySelector('button[data-offset]:enabled') : button).focus({ preventScroll: true });
+  });
+
+  list.addEventListener('dragstart', event => {
+    if (!editing || !event.target.closest('.watch-order-handle')) return;
+    dragged = event.target.closest('[data-watch-key]');
+    dragged.classList.add('watch-order-dragging');
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', dragged.dataset.watchKey);
+  });
+  list.addEventListener('dragover', event => {
+    if (!dragged) return;
+    const row = event.target.closest('[data-watch-key]');
+    clearTarget();
+    if (!row || row === dragged) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    const rect = row.getBoundingClientRect();
+    after = event.clientY >= (rect.top + rect.bottom) / 2;
+    target = row;
+    target.dataset.dropSide = after ? 'after' : 'before';
+  });
+  list.addEventListener('drop', event => {
+    if (!dragged || !target) return;
+    event.preventDefault();
+    const moved = dragged;
+    list.insertBefore(moved, after ? target.nextElementSibling : target);
+    moved.classList.remove('watch-order-dragging');
+    dragged = null;
+    clearTarget();
+    refresh();
+    announce(moved);
+  });
+  list.addEventListener('dragend', () => {
+    if (dragged) dragged.classList.remove('watch-order-dragging');
+    dragged = null;
+    clearTarget();
+  });
+
+  form.addEventListener('submit', event => {
+    if (submit.disabled) {
+      event.preventDefault();
+      return;
+    }
+    submit.disabled = true;
+    feedback.textContent = '正在保存顺序。';
+  });
+  function resumeEditor() {
+    const restored = restoreDraft();
+    if (!restored) list.append(...original);
+    showEditor(restored || root.dataset.orderError === 'true');
+  }
+  resumeEditor();
+  window.addEventListener('pageshow', event => { if (event.persisted) resumeEditor(); });
+})();
