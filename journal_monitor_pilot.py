@@ -19,6 +19,7 @@ from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup
 import journal_access as access
+import journal_net as net
 
 START, WEEK, END = "2026-11-14", "2026-11-21", "2026-11-27"
 INFORMS = "https://pubsonline.informs.org/action/showFeed?type=etoc&feed=rss&jc=mnsc"
@@ -223,7 +224,8 @@ def add_feed_record(records, paper):
 
 def fetch(url):
     request = Request(url, headers={"User-Agent": "JournalMonitorPilot/1.0", "Accept-Encoding": "identity"})
-    with urlopen(request, timeout=20) as response:
+    net.authorize_openalex(request)
+    with net.request(url), urlopen(request, timeout=20) as response:
         return response.read()
 
 
@@ -653,9 +655,21 @@ def link(url, label):
     return f'<a href="{escape(url, quote=True)}">{escape(label)}</a>'
 
 
-def card(paper, *, registry_candidate=False):
+def article_date_basis(paper, *, registry_candidate=False):
     normalize_paper(paper)
-    rss_item = bool(paper.feed_source)
+    if registry_candidate:
+        return f"{paper.registry_date} · DOI 登记日，发表日待核"
+    if paper.date:
+        return f"{paper.date} · {paper.date_source}"
+    if paper.feed_source:
+        return f"RSS 条目日期 {paper.rss_date or '未提供'} · 发表日待核"
+    if paper.registry_date:
+        return f"{paper.registry_date} · DOI 登记日，发表日待核"
+    return "发表日待核"
+
+
+def card(paper, *, registry_candidate=False):
+    dates = article_date_basis(paper, registry_candidate=registry_candidate)
     is_snippet = paper.abstract_kind == "snippet"
     abstract_heading = f"{'来源简介 / 摘要片段' if is_snippet else '原文摘要'} · {paper.abstract_source}"
     reason = ABSTRACT_MISSING.get(paper.abstract_status, ABSTRACT_MISSING[""])
@@ -665,15 +679,6 @@ def card(paper, *, registry_candidate=False):
         if paper.abstract else f'<p class="missing" data-abstract-status="{escape(paper.abstract_status, quote=True)}">未获取原文摘要 · {escape(reason)}</p>'
     )
     doi_url = ("https://doi.org/" + paper.doi) if paper.doi else ""
-    dates = f"{paper.date} · {paper.date_source}" if paper.date else ""
-    if registry_candidate:
-        dates = f"{paper.registry_date} · DOI 登记日，发表日待核"
-    elif not dates and rss_item:
-        dates = f"RSS 条目日期 {paper.rss_date or '未提供'} · 发表日待核"
-    elif not dates and paper.registry_date:
-        dates = f"{paper.registry_date} · DOI 登记日，发表日待核"
-    elif not dates:
-        dates = "发表日待核"
     evidence = [(label, getattr(paper, kind + "_date"), getattr(paper, kind + "_source"))
                 for kind, label in DATE_TYPES]
     evidence += [("正式刊期（月）", paper.issue_period if not paper.issue_date else "", "Crossref 印刷刊期"),

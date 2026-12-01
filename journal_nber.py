@@ -11,6 +11,7 @@ from time import time
 from urllib.request import Request, urlopen
 
 import journal_monitor_pilot as papers
+import journal_net as net
 from journal_web_sources import SourceResult, doi_value
 
 ISSN = "0898-2937"
@@ -25,7 +26,7 @@ def official_text(filename):
     request = Request(DATA + filename, headers={
         "User-Agent": "JournalDigest/1.0", "Accept-Encoding": "gzip",
     })
-    with urlopen(request, timeout=20) as response:
+    with net.request(request.full_url), urlopen(request, timeout=20) as response:
         stream = gzip.GzipFile(fileobj=response) if response.headers.get("Content-Encoding") == "gzip" else response
         with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
             yield text

@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 from bs4 import BeautifulSoup
 
 import journal_monitor_pilot as papers
+import journal_net as net
 
 DOI = re.compile(r"^10\.\d{4,9}/[^\s<>]+$", re.I)
 ISSN = re.compile(r"\b\d{4}-\d{3}[\dX]\b", re.I)
@@ -85,37 +86,44 @@ def fetch_public(value):
     """Bound downloads and validate the address actually connected to, including redirects."""
     url = public_url(value)
     for _ in range(5):
-        target = urlsplit(url)
-        addresses = _public_ips(target.hostname)
-        with_connection = http.client.HTTPSConnection(target.hostname, timeout=6)
-        # Keep the hostname for TLS checks while connecting to the validated address.
-        with_connection._create_connection = lambda _address, timeout, source_address: socket.create_connection(
-            (addresses[0], 443), timeout, source_address
-        )
-        try:
-            destination = target.path + ("?" + target.query if target.query else "")
-            with_connection.request("GET", destination, headers={
-                "User-Agent": "JournalDigest/1.0",
-                "Accept": "text/html,application/xhtml+xml,application/rss+xml,application/atom+xml,application/xml,text/xml",
-                "Accept-Encoding": "identity",
-            })
-            response = with_connection.getresponse()
-            if response.status in {301, 302, 303, 307, 308} and response.getheader("Location"):
-                url = public_url(urljoin(url, response.getheader("Location")))
-                continue
-            if response.status != 200:
-                raise HTTPError(url, response.status, response.reason, response.headers, None)
-            content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].lower()
-            if content_type and not ("html" in content_type or "xml" in content_type or content_type == "text/plain"):
-                raise ValueError("来源没有返回网页或订阅内容。")
-            limit = 3_000_000
-            content = response.read(limit + 1)
-            if len(content) > limit:
-                raise ValueError("来源页面超过 3 MB，建议填写期刊卷期页或 RSS。")
-            return url, content
-        finally:
-            with_connection.close()
+        with net.request(url):
+            destination, content = fetch_public_page(url)
+        if content is not None:
+            return destination, content
+        url = destination
     raise ValueError("期刊来源重定向次数过多。")
+
+
+def fetch_public_page(url):
+    target = urlsplit(url)
+    addresses = _public_ips(target.hostname)
+    with_connection = http.client.HTTPSConnection(target.hostname, timeout=6)
+    # Keep the hostname for TLS checks while connecting to the validated address.
+    with_connection._create_connection = lambda _address, timeout, source_address: socket.create_connection(
+        (addresses[0], 443), timeout, source_address
+    )
+    try:
+        destination = target.path + ("?" + target.query if target.query else "")
+        with_connection.request("GET", destination, headers={
+            "User-Agent": "JournalDigest/1.0",
+            "Accept": "text/html,application/xhtml+xml,application/rss+xml,application/atom+xml,application/xml,text/xml",
+            "Accept-Encoding": "identity",
+        })
+        response = with_connection.getresponse()
+        if response.status in {301, 302, 303, 307, 308} and response.getheader("Location"):
+            return public_url(urljoin(url, response.getheader("Location"))), None
+        if response.status != 200:
+            raise HTTPError(url, response.status, response.reason, response.headers, None)
+        content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].lower()
+        if content_type and not ("html" in content_type or "xml" in content_type or content_type == "text/plain"):
+            raise ValueError("来源没有返回网页或订阅内容。")
+        limit = 3_000_000
+        content = response.read(limit + 1)
+        if len(content) > limit:
+            raise ValueError("来源页面超过 3 MB，建议填写期刊卷期页或 RSS。")
+        return url, content
+    finally:
+        with_connection.close()
 
 
 @dataclass(frozen=True)
@@ -439,9 +447,15 @@ def enrich(records, stamp, *, total=24, per_host=6, blocked_hosts=(), blockages=
                 paper.abstract_status = paper.abstract_status or "deferred"
                 continue
             attempted[host] += 1
+            previous_check = paper.abstract_checked_at
             paper.abstract_checked_at = stamp
             try:
                 found, reason = verified_page(paper, url)
+            except net.Deferred:
+                attempted[host] -= 1
+                paper.abstract_checked_at = previous_check
+                blocked.add(host)
+                continue
             except HTTPError as exc:
                 found, reason = None, "unavailable"
                 if exc.code in {401, 403, 429}:

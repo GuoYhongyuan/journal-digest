@@ -15,7 +15,7 @@ if ((Get-TimeZone).Id -ne 'China Standard Time') {
     throw 'This setup expects the Windows local time zone to be UTC+08:00 China Standard Time.'
 }
 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
-$collectionSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 15) -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$collectionSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 15) -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $readerSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $tasks = @(
     @{

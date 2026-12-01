@@ -434,11 +434,14 @@ def remove_web_source(state, key, source_key):
         db.execute("DELETE FROM journal_sources WHERE journal=? AND kind=? AND url=?", (key, source.kind, source.url))
 
 
-def works_url(issns, start, end, *, rows=500, cursor=None):
+def works_url(issns, start, end, *, rows=500, cursor=None, registration=False):
+    field = "created-date" if registration else "pub-date"
     filters = ["type:journal-article", *(f"issn:{issn}" for issn in issns),
-               f"from-pub-date:{start}", f"until-pub-date:{end}"]
+               f"from-{field}:{start}", f"until-{field}:{end}"]
     parameters = {"filter": ",".join(filters), "rows": rows,
                   "select": sources.CROSSREF_FIELDS}
+    if registration:
+        parameters.update(sort="created", order="desc")
     if cursor is not None:
         parameters["cursor"] = cursor
     return sources.query_url(CROSSREF_WORKS, **parameters)
@@ -470,4 +473,21 @@ def crossref_papers(issns, start, end):
         cursor = message.get("next-cursor")
     if len(seen) != expected:
         raise ValueError("Crossref result count and unique DOI count differ.")
+    return records
+
+
+def crossref_registration(issns, start, end):
+    """Use recent registrations as a discovery signal, never as publication dates."""
+    message = crossref_message(works_url(issns, start, end, rows=500, registration=True), "work-list")
+    begin, finish = start.isoformat(), end.isoformat()
+    records, seen = {}, set()
+    for work in message["items"]:
+        doi = sources.identifier(work["DOI"])
+        if doi in seen or not set(issns).intersection(work.get("ISSN") or []):
+            raise ValueError("Crossref returned a duplicate DOI or a different journal ISSN.")
+        seen.add(doi)
+        paper = sources.cr_paper(doi, work)
+        if (any(begin <= value <= finish for value in (paper.online_date, paper.issue_date, paper.index_date))
+                or sources.registry_candidate_in_window(paper, begin, finish)):
+            records[doi] = paper
     return records

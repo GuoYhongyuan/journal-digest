@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
@@ -27,6 +26,7 @@ import journal_access as access
 import journal_chinese as chinese
 import journal_cnki_rss as cnki_rss
 import journal_monitor_pilot as sources
+import journal_net as net
 import journal_nber as nber
 import journal_store as store
 import journal_web_sources as web
@@ -58,6 +58,8 @@ class Check(NamedTuple):
     count: int
     error: str = ""
     coverage: str = "window"
+    retry_at: str = ""
+    attempted: bool = True
 
 
 def dates_for_report(now, mode, manual_end):
@@ -197,6 +199,9 @@ def source_groups(start, end, journals):
             providers[0][f"{journal.key}.crossref"] = (
                 lambda issns=journal.issns: catalog.crossref_papers(issns, start, end)
             )
+            providers[0][f"{journal.key}.crossref_created"] = (
+                lambda issns=journal.issns: catalog.crossref_registration(issns, start, end)
+            )
             providers[1][f"{journal.key}.openalex"] = (
                 lambda issns=journal.issns: generic_openalex(issns, start, end)
             )
@@ -211,39 +216,34 @@ def source_groups(start, end, journals):
     return providers
 
 
-def check_sources(start, end, journals, *, only=None):
-    providers = source_groups(start, end, journals)
-    if only is not None:
-        providers = [{key: fetch for key, fetch in group.items() if key in only} for group in providers]
-
-    def check_group(jobs):
-        out = {}
-        for key, fetch in jobs.items():
-            coverage = "snapshot" if key.endswith((".rss", ".cnki_rss")) or key == "cities.crossref" else "window"
-            for attempt in range(2):
-                try:
-                    data = fetch()
-                    if isinstance(data, web.SourceResult):
-                        coverage = data.coverage
-                        data = data.records
-                    out[key] = Check(data, len(data), coverage=coverage)
-                    break
-                except (URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, HTTPException) as error:
-                    retryable = isinstance(error, (URLError, TimeoutError)) and (
-                        not isinstance(error, HTTPError) or error.code in {429, 500, 502, 503, 504}
-                    )
-                    if retryable and attempt == 0:
-                        sleep(1)
-                        continue
-                    message = re.sub(r"\s+", " ", str(error))[:180]
-                    out[key] = Check({}, 0, f"{type(error).__name__}: {message}", coverage)
-                    break
-        return out
-
+def check_sources(start, end, journals, *, only=None, pacer):
     results = {}
-    with ThreadPoolExecutor(max_workers=4) as workers:
-        for outcome in workers.map(check_group, (group for group in providers if group)):
-            results.update(outcome)
+    for group in source_groups(start, end, journals):
+        for name, fetch in group.items():
+            if only is not None and name not in only:
+                continue
+            coverage = store.source_coverage(name, {"policy": 2})
+            key = f"source:{name}"
+            if retry_at := pacer.until(key):
+                results[name] = Check({}, 0, "来源暂缓，届期后可再检查", coverage, retry_at, False)
+                continue
+            try:
+                data = fetch()
+                if isinstance(data, web.SourceResult):
+                    coverage = data.coverage
+                    data = data.records
+                results[name] = Check(data, len(data), coverage=coverage)
+                pacer.clear(key)
+            except net.Deferred as error:
+                results[name] = Check({}, 0, str(error), coverage, error.until, False)
+            except (OSError, ValueError, KeyError, TypeError, HTTPException) as error:
+                retry_at = ""
+                if isinstance(error, HTTPError):
+                    retry_at = pacer.until(f"host:{urlsplit(error.url or '').hostname}")
+                if not retry_at:
+                    retry_at = pacer.failure(key, type(error).__name__)
+                message = re.sub(r"\s+", " ", str(error))[:180]
+                results[name] = Check({}, 0, f"{type(error).__name__}: {message}", coverage, retry_at)
     return results
 
 
@@ -276,10 +276,16 @@ def normalized_papers(checks, start, end, journals):
             papers = dict(get(f"{key}.nber"))
         else:
             crossref = get(f"{key}.crossref")
+            for doi, paper in get(f"{key}.crossref_created").items():
+                if doi in crossref:
+                    if not sources.separate_identity(crossref[doi], paper):
+                        store.merge(crossref[doi], paper)
+                else:
+                    crossref[doi] = paper
             indexed = get(f"{key}.openalex")
             for doi, paper in crossref.items():
                 supplemental = indexed.get(doi)
-                if supplemental is not None:
+                if supplemental is not None and not sources.separate_identity(paper, supplemental):
                     store.merge(paper, supplemental)
             papers = indexed | crossref
         for extra in (get(f"{key}.cnki_rss"), *(get(f"{key}.{config.key}") for config in journal.web_sources)):
@@ -301,8 +307,28 @@ def checks_by_journal(checks, key):
     return {name: check for name, check in checks.items() if name.split(".", 1)[0] == key}
 
 
+def rolling_checks(state, end):
+    """Latest outcome per source for the rolling three-week collection."""
+    path = state / store.DB_NAME
+    if not path.is_file():
+        return {}
+    start = end - (DAILY_WINDOW - 1) * DAY
+    checks = {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():
+            return {}
+        for (raw,) in db.execute("""SELECT checks FROM runs
+            WHERE mode IN ('collect','refresh') AND date_start=? AND date_end=? ORDER BY id DESC""",
+            (str(start), str(end))):
+            for name, result in json.loads(raw).items():
+                old = checks.get(name)
+                if old is None or old["error"] and not result["error"]:
+                    checks[name] = result
+    return checks
+
+
 @contextmanager
-def collection_lock(state):
+def collection_lock(state, *, timeout=30 * 60):
     state.mkdir(parents=True, exist_ok=True)
     with (state / "collection.lock").open("a+b") as handle:
         if os.name == "nt":
@@ -314,7 +340,7 @@ def collection_lock(state):
             import fcntl
             def lock(acquire):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB if acquire else fcntl.LOCK_UN)
-        deadline = monotonic() + 240
+        deadline = monotonic() + timeout
         waited = False
         while True:
             try:
@@ -334,11 +360,11 @@ def collection_lock(state):
 
 
 def reusable_checks(state, mode, start, end, names, stamp, waited):
-    if (mode != "collect" and not waited) or not names or not (state / store.DB_NAME).is_file():
+    rolling = mode in {"collect", "refresh"}
+    if (not rolling and not waited) or not names or not (state / store.DB_NAME).is_file():
         return {}
-    # A daily retry retains this day's successes. Other runs reuse only a matching, overlapping collection.
     overlap_start = (datetime.fromisoformat(stamp) - timedelta(minutes=10)).isoformat()
-    earliest = "" if mode == "collect" else overlap_start
+    earliest = "" if rolling else overlap_start
     cache = {}
     with closing(sqlite3.connect((state / store.DB_NAME).resolve().as_uri() + "?mode=ro",
                                  uri=True, timeout=5)) as db:
@@ -346,9 +372,9 @@ def reusable_checks(state, mode, start, end, names, stamp, waited):
             return {}
         rows = db.execute("""SELECT started_at,mode,checks FROM runs
             WHERE date_start=? AND date_end=? AND started_at>=?
-            ORDER BY started_at DESC,id DESC""", (str(start), str(end), earliest))
+            ORDER BY id DESC""", (str(start), str(end), earliest))
         for checked_at, saved_mode, raw in rows:
-            if mode == "collect" and saved_mode != "collect" and (not waited or checked_at < overlap_start):
+            if rolling and saved_mode not in {"collect", "refresh"} and (not waited or checked_at < overlap_start):
                 continue
             for name, check in json.loads(raw).items():
                 if name in names and not check["error"]:
@@ -358,9 +384,13 @@ def reusable_checks(state, mode, start, end, names, stamp, waited):
     return cache
 
 
-def collect_window(state, mode, start, end, stamp, journals, *, only=None):
-    with collection_lock(state) as waited:
-        return collect_locked_window(state, mode, start, end, stamp, journals, only, waited)
+def collect_window(state, mode, start, end, stamp, journals, *, only=None, lock_timeout=30 * 60):
+    with collection_lock(state, timeout=lock_timeout) as waited:
+        with closing(sqlite3.connect(state / store.DB_NAME, timeout=45)) as db:
+            store.setup_db(db)
+            pacer = net.Pacer(db)
+            with net.activate(pacer):
+                return collect_locked_window(state, mode, start, end, stamp, journals, only, waited, pacer)
 
 
 def collect_access(state, by_journal, day):
@@ -396,13 +426,22 @@ def collect_access(state, by_journal, day):
             paper.access = evidence[paper.doi]
 
 
-def collect_locked_window(state, mode, start, end, stamp, journals, only, waited):
+def cached_access_candidates(state, by_journal, start, end):
+    with closing(sqlite3.connect((state / store.DB_NAME).resolve().as_uri() + "?mode=ro",
+                                 uri=True, timeout=5)) as db:
+        dated, pending = store.window_records(db, str(start), str(end), str(end), by_journal)
+    return {key: {paper.key: paper for paper in (*dated[key], *pending.get(key, ()))
+                  if paper.doi and not paper.access and paper.key not in rows}
+            for key, rows in by_journal.items()}
+
+
+def collect_locked_window(state, mode, start, end, stamp, journals, only, waited, pacer):
     names = {name for group in source_groups(start, end, journals) for name in group}
     if only is not None:
         names &= set(only)
     reused = reusable_checks(state, mode, start, end, names, stamp, waited)
     needed = names - reused.keys()
-    checks = check_sources(start, end, journals, only=needed) if needed else {}
+    checks = check_sources(start, end, journals, only=needed, pacer=pacer) if needed else {}
     by_journal, counts = {}, {}
     for journal in journals:
         relevant = checks_by_journal(checks, journal.key)
@@ -419,14 +458,14 @@ def collect_locked_window(state, mode, start, end, stamp, journals, only, waited
     for key, rows in by_journal.items():
         by_journal[key] = {ident: paper for ident, paper in rows.items() if not sources.journal_notice(paper.title)}
         counts[key] = len(by_journal[key])
-    if only is None and mode not in {"backfill", "catch-up"}:
-        throttled = any(name.endswith(".openalex") and "HTTP Error 429" in check.error
-                        for name, check in checks.items())
-        if throttled:
-            LOG.info("OpenAlex 本轮已限流，OA 补查顺延")
-        else:
-            collect_access(state, by_journal, datetime.fromisoformat(stamp).date())
-    summary = {name: {"count": check.count, "error": check.error, "coverage": check.coverage, "policy": 2}
+    cached_access = {}
+    if only is None and mode not in {"refresh", "backfill", "catch-up"} and not pacer.until(f"host:{net.OPENALEX}"):
+        # Batch fallback lookups in the daily collection, including papers gathered by the reader.
+        cached_access = cached_access_candidates(state, by_journal, start, end) if mode == "collect" and reused else {}
+        access_candidates = {key: rows | cached_access.get(key, {}) for key, rows in by_journal.items()}
+        collect_access(state, access_candidates, datetime.fromisoformat(stamp).date())
+    summary = {name: {"count": check.count, "error": check.error, "coverage": check.coverage, "policy": 2,
+                      "retry_at": check.retry_at, "attempted": check.attempted}
                for name, check in checks.items()}
     for name, (check, observed) in reused.items():
         summary[name] = {**check, "reused_from": observed}
@@ -444,6 +483,10 @@ def collect_locked_window(state, mode, start, end, stamp, journals, only, waited
                     stored = store.upsert(db, key, paper, stamp)
                     if observed_feed:
                         db.execute("INSERT OR IGNORE INTO feed_observations VALUES (?,?,?)", (key, stamp, stored.key))
+            for key, rows in cached_access.items():
+                for paper in rows.values():
+                    if paper.access:
+                        store.upsert(db, key, paper, stamp, observed=False)
             prior_feeds = {(name.split(".", 1)[0], observed) for name, (check, observed) in reused.items()
                            if store.source_coverage(name, check) != "window"}
             for key, observed in prior_feeds:
@@ -457,9 +500,9 @@ def collect_locked_window(state, mode, start, end, stamp, journals, only, waited
                               {name: summary[name] for name in checks})
             if only is None and mode not in {"backfill", "catch-up"}:
                 abstract_queue.queue_unverified_dates(db, by_journal, start_text, end_text, stamp)
-        if only is None and mode not in {"backfill", "catch-up"} and (not reused or mode != "collect" and needed):
+        if only is None and mode not in {"backfill", "catch-up"} and (mode != "refresh" or needed):
             queue_stamp = datetime.now(BEIJING).isoformat()
-            checked, recovered = abstract_queue.work(db, by_journal, queue_stamp)
+            checked, recovered = abstract_queue.work(db, by_journal, queue_stamp, limit=2 if mode == "refresh" else 24)
             counts["公开文章页已检查"] = checked
             counts["从公开文章页补到摘要"] = recovered
             with db:
@@ -489,17 +532,28 @@ def catalog_health(state, journals):
     names = {name for group in plans for name in group}
     path = state / store.DB_NAME
     history = {}
+    retries = {}
     if path.is_file():
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='source_health'").fetchone():
                 history = store.source_health(db)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='source_retry'").fetchone():
+                retries = dict(db.execute("SELECT name,until FROM source_retry WHERE until>?",
+                                          (datetime.now(timezone.utc).isoformat(),)))
     output = {}
     for journal in journals:
         current = {}
         custom = {config.key: web.SOURCE_TYPES[config.kind] for config in journal.web_sources}
+        custom_hosts = {config.key: urlsplit(config.url).hostname for config in journal.web_sources}
         for name in sorted(item for item in names if item.split(".", 1)[0] == journal.key):
             kind = name.split(".", 1)[1]
+            host = custom_hosts.get(kind, {
+                "openalex": net.OPENALEX, "crossref": "api.crossref.org", "crossref_created": "api.crossref.org",
+                "nber": "data.nber.org", "cnki_rss": urlsplit(cnki_rss.feed_url(journal.rss_code)).hostname
+                if journal.rss_code else "",
+            }.get(kind, ""))
             current[name] = {"label": custom.get(kind, store.SOURCE_LABELS.get(kind, kind)), "policy": 2,
+                             "retry_at": max(retries.get(f"source:{name}", ""), retries.get(f"host:{host}", "")),
                              **history.get(name, {})}
         latest = max((item for item in current.values() if item.get("checked_at")),
                      key=lambda item: (item["checked_at"], item["end"]), default=None)
@@ -587,7 +641,8 @@ def range_checks(db, plans, start, end, window_plans):
             first_day, last_day = date.fromisoformat(first), date.fromisoformat(last)
             entry = checks.setdefault(name, {**check, "policy": 2, "coverage": "snapshot",
                                              "covers_range": False, "attempted": []})
-            entry["attempted"].append((max(first_day, start), min(last_day, end)))
+            if check.get("attempted", True):
+                entry["attempted"].append((max(first_day, start), min(last_day, end)))
             if mode == "window" and not check.get("error"):
                 spans, latest = windows.setdefault(name, ([], check))
                 spans.append((first_day, last_day))
@@ -715,6 +770,8 @@ def journal_source_links(journals, lookup_start, lookup_end):
             links.extend(source_links[journal.key])
         elif journal.indexed:
             links.append((f"{journal.title} · Crossref", catalog.works_url(journal.issns, a, b)))
+            if journal.key not in catalog.BUILT_IN_KEYS and journal.key not in catalog.LOCAL_SOURCE_LABELS:
+                links.append((f"{journal.title} · Crossref DOI 登记", catalog.works_url(journal.issns, a, b, registration=True)))
             links.extend((f"{journal.title} · OpenAlex · {issn}", sources.oa_url(issn, a, b))
                          for issn in journal.issns)
         links.extend((f"{journal.title} · {web.SOURCE_TYPES[config.kind]}", config.url)
@@ -993,21 +1050,21 @@ def recover_latest_pointer(state):
 
 
 def collected_issue(state, cutoff, journals):
-    """Reuse stored checks made after the reporting week closed."""
+    """Reuse sources already checked for the full report range after the issue closed."""
     path = state / store.DB_NAME
     if not path.is_file():
-        return None
-    week, following = cutoff - timedelta(days=6), cutoff + DAY
-    planned = {name for group in source_groups(week, following, journals) for name in group}
+        return {}
+    first, following = cutoff - timedelta(days=13), cutoff + DAY
+    planned = {name for group in source_groups(first, following, journals) for name in group}
+    checks = {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-        for first, raw, totals in db.execute("""SELECT date_start,checks,counts FROM runs
-            WHERE mode IN ('collect','weekly','catch-up') AND date_start <= ? AND date_end = ?
-            ORDER BY started_at DESC,id DESC""", (week.isoformat(), following.isoformat())):
-            all_checks = json.loads(raw)
-            checks = {name: all_checks[name] for name in planned if name in all_checks}
-            if planned == checks.keys() and checks and not failures_for(checks, journals):
-                return date.fromisoformat(first), following, checks, json.loads(totals)
-    return None
+        for stamp, raw in db.execute("""SELECT started_at,checks FROM runs
+            WHERE mode IN ('collect','refresh') AND date_start <= ? AND date_end = ?
+            ORDER BY id DESC""", (first.isoformat(), following.isoformat())):
+            for name, item in json.loads(raw).items():
+                if name in planned and not item["error"]:
+                    checks.setdefault(name, {**item, "reused_from": item.get("reused_from", stamp)})
+    return checks
 
 
 def issue_checks(db, start, end):
@@ -1061,16 +1118,19 @@ def collect_issue(state, kind, cutoff, now, journals):
         mode = {"weekly": "weekly", "catch-up": "backfill", "preview": "preview"}[kind]
         stamp = now.isoformat()
         stage = "回查期刊来源"
-        prior = collected_issue(state, cutoff, journals) if archived and not checks else None
-        if checks:
+        prior = collected_issue(state, cutoff, journals) if archived else {}
+        if checks or prior:
             plans = {name for group in source_groups(start, end, journals) for name in group}
-            failed_sources = {name for name in plans & checks.keys() if checks[name]["error"]}
+            checks = {name: item for name, item in checks.items() if name in plans}
+            for name, item in prior.items():
+                if name not in checks or checks[name]["error"]:
+                    checks[name] = item
+            failed_sources = {name for name in plans if name not in checks or checks[name]["error"]}
             if failed_sources:
                 LOG.info("%s 截至 %s：重试 %d 个失败来源", kind, cutoff, len(failed_sources))
-                collect_window(state, kind, start, end, stamp, journals, only=failed_sources)
-        elif prior:
-            start, end, checks, counts = prior
-            LOG.info("%s 截至 %s：复用 %s 至 %s 的 %d 个来源检查", kind, cutoff, start, end, len(checks))
+                retried, totals = collect_window(state, kind, start, end, stamp, journals, only=failed_sources)
+                checks.update(retried)
+                counts.update(totals)
         else:
             checks, counts = collect_window(state, kind, start, end, stamp, journals)
         report = record_count = None
@@ -1083,11 +1143,14 @@ def collect_issue(state, kind, cutoff, now, journals):
                     return 0
                 saved, totals = issue_checks(db, start, end)
                 if saved:
-                    checks, counts = saved, totals
+                    for name, item in saved.items():
+                        if name not in checks or checks[name]["error"] or not item["error"] and name not in prior:
+                            checks[name] = item
+                    counts = {**totals, **counts}
             errors = failures_for(checks, journals)
             if any(not check["error"] for check in checks.values()) or not journals:
                 report, record_count = publish(state, db, mode, cutoff, start, end, checks, counts, journals,
-                                               reused=prior is not None)
+                                               reused=bool(prior))
             status = ("partial" if errors else "published") if report else "failed"
             stage = "保存发布状态"
             if archived:
@@ -1119,6 +1182,7 @@ def schedule_overview(state, now):
     if latest_formal_report(state) is None and due not in missing:
         missing.append(due)
     output = {"daily_next": daily, "weekly_next": weekly, "missing": missing,
+              "daily_status": daily_status(state, now),
               "partial": partial_weeks(state, due), "events": {}, "issue_attempts": {}}
     path = state / store.DB_NAME
     if not path.is_file():
@@ -1142,6 +1206,33 @@ def schedule_overview(state, now):
     return output
 
 
+def daily_status(state, now):
+    due = datetime.combine(now.date(), DAILY_AT, BEIJING)
+    if now < due:
+        due -= DAY
+    output = {"expected": str(due.date()), "status": "waiting", "date": "", "ok": 0, "total": 0}
+    path = state / store.DB_NAME
+    if not path.is_file():
+        return output
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='publication_events'").fetchone():
+            return output
+        event = db.execute("""SELECT COALESCE(NULLIF(week_end,''),substr(completed_at,1,10)),status,completed_at
+              FROM publication_events WHERE kind='daily' ORDER BY id DESC LIMIT 1""").fetchone()
+        if not event:
+            return output
+        end, status, stamp = event
+        row = db.execute("""SELECT checks FROM runs WHERE mode='collect' AND date_end=?
+            ORDER BY id DESC LIMIT 1""", (end,)).fetchone()
+    checks = json.loads(row[0]) if row else {}
+    output.update(date=end, status=status, total=len(checks), ok=sum(not item["error"] for item in checks.values()))
+    if end < output["expected"]:
+        output["status"] = "pending" if now - due < timedelta(minutes=15) else "missed"
+    elif status == "running" and now - datetime.fromisoformat(stamp) > timedelta(minutes=60):
+        output["status"] = "failed"
+    return output
+
+
 def run(mode, manual_end, state, now):
     due = dates_for_report(now, "weekly", manual_end)
     try:
@@ -1159,11 +1250,17 @@ def run(mode, manual_end, state, now):
             return result
     else:
         start, end = now.date() - timedelta(days=DAILY_WINDOW - 1), now.date()
-        checks, counts = collect_window(state, "collect", start, end, now.isoformat(), journals)
+        state.mkdir(parents=True, exist_ok=True)
+        record_publication(state, "daily", end, now, "running", None, [])
+        try:
+            checks, counts = collect_window(state, "collect", start, end, now.isoformat(), journals)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            record_publication(state, "daily", end, datetime.now(BEIJING), "failed", None, [type(error).__name__])
+            raise
         errors = failures_for(checks, journals)
         good = any(not item["error"] for item in checks.values())
         status = ("partial" if errors else "complete") if good or not journals else "failed"
-        record_publication(state, "daily", None, datetime.now(BEIJING), status, None, errors)
+        record_publication(state, "daily", end, datetime.now(BEIJING), status, None, errors)
         print(store.encode({"mode": "collect", "status": status, "checks": checks, "counts": counts}), flush=True)
         result = 2 if errors else 0
     # Recover one missing week per invocation so a long outage cannot overrun scheduled collection.

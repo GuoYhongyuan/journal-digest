@@ -11,7 +11,7 @@ import journal_web_sources as web
 
 DB_NAME = "journal_state.sqlite3"
 SOURCE_LABELS = {
-    "crossref": "Crossref", "openalex": "OpenAlex", "europepmc": "Europe PMC",
+    "crossref": "Crossref", "crossref_created": "Crossref DOI 登记", "openalex": "OpenAlex", "europepmc": "Europe PMC",
     "rss": "出版商 RSS", "cnki_rss": "知网 RSS", "archive": "期刊官网", "nber": "NBER 官方元数据",
 }
 STATUS_LABELS = {
@@ -42,6 +42,20 @@ def _aliases(paper):
 
 
 def setup_db(db):
+    _setup_v3(db)
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+            db.execute("""CREATE TABLE IF NOT EXISTS source_retry (
+                name TEXT PRIMARY KEY, until TEXT NOT NULL, failures INTEGER NOT NULL, reason TEXT NOT NULL
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS runs_by_mode_end ON runs(mode,date_end,started_at)")
+            db.execute("PRAGMA user_version=4")
+
+
+def _setup_v3(db):
     _setup_v2(db)
     if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
         return
@@ -142,6 +156,8 @@ def _setup_v2(db):
 
 def save_health(db, started, begin, end, checks):
     for name, check in checks.items():
+        if not check.get("attempted", True):
+            continue
         error = check.get("error", "")
         coverage = source_coverage(name, check)
         db.execute("""INSERT INTO source_health VALUES (?,?,?,?,?,?,?,?)
@@ -159,7 +175,7 @@ def save_health(db, started, begin, end, checks):
 def source_coverage(name, check):
     mode = check.get("coverage", "window")
     category = name.split(".", 1)[-1]
-    if category in {"rss", "cnki_rss"} or name == "cities.crossref":
+    if category in {"rss", "cnki_rss", "crossref_created"} or name == "cities.crossref":
         return "snapshot"
     if check.get("policy", 1) < 2 and (category == "archive" or category.startswith("custom-")):
         return "snapshot"

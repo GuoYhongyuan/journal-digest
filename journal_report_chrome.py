@@ -28,12 +28,14 @@ from urllib.request import ProxyHandler, Request, build_opener
 from bs4 import BeautifulSoup
 
 import journal_catalog as catalog
+import journal_abstract_queue as abstract_queue
 import journal_access as access
 import journal_chinese as chinese
 import journal_cnki_rss as cnki_rss
 import journal_manual as manual
 import journal_marks as reading
 import journal_monitor_pilot as papers
+import journal_refresh as refresh
 import journal_store as store
 import journal_web_sources as web
 import journal_weekly as weekly
@@ -828,6 +830,7 @@ def schedule_panel(doc, state):
     last = shown.get("published")
     complete = shown.get("complete")
     for text_ in (
+        daily_caption(status["daily_status"]),
         f"下次日采集 {status['daily_next']:%m 月 %d 日 %H:%M}（北京时间）",
         f"下次正式周报 {planned}（北京时间）",
         "本机需开机并保持 Windows 登录。休眠时能否准点运行取决于 Windows 唤醒设置。",
@@ -855,6 +858,30 @@ def schedule_panel(doc, state):
             failures.append(item)
         panel.append(failures)
     return panel
+
+
+def daily_caption(status):
+    labels = {"waiting": "等待首次运行", "pending": "等待启动", "running": "进行中",
+              "missed": "未记录本期任务", "complete": "完成", "partial": "部分完成", "failed": "失败或中断"}
+    phase = status["status"]
+    stamp = status["expected"] if phase in {"pending", "missed"} else status["date"]
+    text = f"定时日采集{f' {stamp[5:]}' if stamp else ''} · {labels[phase]}"
+    if status["total"] and phase in {"complete", "partial", "failed", "missed"}:
+        caption = "上次 " if phase == "missed" else ""
+        text += f" · {caption}{status['ok']}/{status['total']} 个来源成功"
+    return text
+
+
+def background_line(doc, state, refresh_token, *, overview):
+    node = doc.new_tag("div", attrs={"class": "collection-line", "lang": "zh-CN", "translate": "no"})
+    if overview:
+        daily = doc.new_tag("a", href="#schedule", attrs={"data-daily-collection": ""})
+        daily.string = daily_caption(weekly.daily_status(state, datetime.now(weekly.BEIJING)))
+        node.append(daily)
+    if refresh_token:
+        live = doc.new_tag("span", attrs={"data-background-status": refresh_token, "role": "status", "hidden": ""})
+        node.append(live)
+    return node
 
 
 def run_problem_notice(doc, problem):
@@ -916,7 +943,7 @@ def article_tools(doc):
 aria-label="筛选本刊文章">
 <form>
 <label for="article-search">搜索本刊文章</label>
-<input type="search" id="article-search" placeholder="输入题名、作者或 DOI" autocomplete="off">
+<input type="search" id="article-search" placeholder="输入题名、作者或 DOI" autocomplete="off" maxlength="160">
 <label class="article-check"><input type="checkbox" id="article-has-abstract">仅有原文摘要</label>
 <label class="article-check" hidden id="oa-filter-label">开放获取
 <select id="article-access-filter">
@@ -926,6 +953,7 @@ aria-label="筛选本刊文章">
 </form><div class="article-tool-actions">
 <button type="button" id="article-titles" aria-pressed="false">只看题名</button>
 <button type="button" id="article-expand" aria-pressed="false">展开全部摘要</button>
+<button type="button" id="article-clear" hidden>清除筛选</button>
 <span id="article-summary" role="status"></span>
 </div><p id="article-no-results" class="empty-section" hidden>没有符合当前筛选的文章。请调整关键词或摘要筛选。</p></section>""", "lxml").section
     return tools
@@ -1040,7 +1068,7 @@ def build_rss_snapshot_page(state, journal, return_path, *, history=False, page=
 
 def build_reading_page(report, issue_path="/", journal=None, *, runs=None, run_notice=None,
                        run_problem=None, follow_run=False, snapshot_run=None, editions=None, query="",
-                       search_return=("", ""), marks=None):
+                       search_return=("", ""), marks=None, rolling=False, refresh_token=""):
     raw = report.read_text(encoding="utf-8") if isinstance(report, Path) else report
     doc = BeautifulSoup(raw, "lxml")
     main = doc.main
@@ -1079,6 +1107,8 @@ def build_reading_page(report, issue_path="/", journal=None, *, runs=None, run_n
                 content.append(notice)
         else:
             content.append(ranges)
+        if runs is not None and rolling and (journal is None or refresh_token and journal in journals):
+            content.append(background_line(doc, runs.state, refresh_token, overview=journal is None))
     current_path = journal_path(issue_path, journal) if journal else issue_path
     if snapshot_run and (recent_path := manual_recent_path(snapshot_run)):
         nav = doc.new_tag("nav", attrs={"class": "range-switcher", "aria-label": "采集快照导航",
@@ -1483,7 +1513,26 @@ def source_status(health):
     return f'<p class="manage-meta collection-state" data-state="{status}">{escape(text)}</p>'
 
 
-def source_form(token, journal, health, values, tested, error, *, opened):
+def article_queue_panel(state, journal):
+    path = state / store.DB_NAME
+    if not path.is_file():
+        return ""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='abstract_jobs'").fetchone():
+            return ""
+        status = abstract_queue.summary(db, journal)
+    number = [f"缺原文摘要 {status['abstract']} 篇", f"日期待核 {status['dates']} 篇",
+              f"作者待补 {status['authors']} 篇"]
+    if status["next_due"]:
+        due = datetime.fromisoformat(status["next_due"]).astimezone(weekly.BEIJING)
+        number.append(f"最早可补查 {due:%m-%d %H:%M}" if due > datetime.now(weekly.BEIJING) else "已进入待补查队列")
+    if status["last_check"]:
+        last = datetime.fromisoformat(status["last_check"]).astimezone(weekly.BEIJING)
+        number.append(f"最近补查 {last:%m-%d %H:%M}")
+    return f'<p class="manage-meta">{" · ".join(number)}</p>'
+
+
+def source_form(token, journal, health, values, tested, error, *, opened, queue_panel=""):
     status = rows = ""
     if journal and health:
         status = source_status(health)
@@ -1499,12 +1548,16 @@ def source_form(token, journal, health, values, tested, error, *, opened):
                 description += f' · {item["begin"]} 至 {item["end"]}'
             if item.get("last_success"):
                 description += " · 上次成功 " + item["last_success"][:16].replace("T", " ")
+            if item.get("retry_at"):
+                retry = datetime.fromisoformat(item["retry_at"]).astimezone(weekly.BEIJING)
+                description += f" · 暂缓至 {retry:%m-%d %H:%M}"
             href = f'<a href="{escape(config.url, quote=True)}">{label}</a>' if config else label
             remove = ""
             if config:
                 remove = catalog_action(token, "remove-source", "binding",
                                         journal.key + "/" + config.key, "移除", "manage-secondary")
             rows += f'<li><div><strong>{href}</strong><p class="manage-meta">{escape(description)}</p></div>{remove}</li>'
+        status += queue_panel
         if rows:
             status += f'<ul class="source-list" role="list">{rows}</ul>'
         if health["failed"]:
@@ -1564,7 +1617,8 @@ def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="
                                else {"issn": rss_issn, "kind": "rss"} if rss_issn else {})
     source_panel_html = source_form(token, source_journal, health.get(source_journal.key) if source_journal else None,
                                     values, source_test, source_error,
-                                    opened=bool(source_key or rss_issn or source_values or source_test or source_error))
+                                    opened=bool(source_key or rss_issn or source_values or source_test or source_error),
+                                    queue_panel=article_queue_panel(state, source_journal.key) if source_journal else "")
     active_rows, inactive_rows, active_journals = [], [], []
     for entry in journals:
         journal = catalog.with_chinese_title(entry)
@@ -1779,19 +1833,40 @@ def build_reading_list(marks, view, requested_page, journal=""):
     return str(doc).encode("utf-8")
 
 
-def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None):
+def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refresh=True):
     expected_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     token = secrets.token_urlsafe(32)
     marks_path = marks_path or state / reading.DB_NAME
     runs = manual.ManualRuns(state)
+    background = refresh.ReaderRefresh(state, runs) if auto_refresh and report is None else None
 
     class ReportHandler(BaseHTTPRequestHandler):
         def log_message(self, format_string, *args):
             pass
 
         def send_page(self, body_expected):
+            if self.path == "/background-refresh":
+                if self.headers.get("Host", "").lower() not in expected_hosts:
+                    self.send_error(400)
+                elif background is None:
+                    self.send_error(404)
+                else:
+                    self.send_progress(body_expected=body_expected)
+                return
             with reading.ReadingMarks(state, marks_path, token) as marks:
                 self.render_page(body_expected, marks)
+
+        def send_progress(self, *, body_expected=True):
+            progress = background.status()
+            progress["daily"] = daily_caption(weekly.daily_status(state, datetime.now(weekly.BEIJING)))
+            body = json.dumps(progress, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body_expected:
+                self.wfile.write(body)
 
         def render_page(self, body_expected, marks):
             if self.headers.get("Host", "").lower() not in expected_hosts:
@@ -1908,11 +1983,19 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None):
                     notice, problem = (run_for_window(runs, begin, finish, requested)
                                        if requested is not None else (None, None))
                     if notice is not None and notice["status"] == "complete" and not query and not return_context[0]:
-                        self.redirect(journal_path(issue_path, journal) if journal else issue_path + "#journals-title")
+                        if journal:
+                            retained = {key: params[key][0] for key in ("article_q", "oa", "full_abstract", "titles")
+                                        if params.get(key, [""])[0]}
+                            target = journal_path(issue_path, journal)
+                            self.redirect(target + ("?" + urlencode(retained) if retained else ""))
+                        else:
+                            self.redirect(issue_path + "#journals-title")
                         return
                     body = build_reading_page(recent, issue_path, journal, runs=runs, run_notice=notice,
                                               run_problem=problem, follow_run=notice is not None,
-                                              query=query, search_return=return_context, marks=marks)
+                                              query=query, search_return=return_context, marks=marks,
+                                              rolling=requested_end is None,
+                                              refresh_token=token if background and requested_end is None else "")
                 elif path == "/" or issue_route:
                     end, journal = issue_route.groups() if issue_route else (None, None)
                     issue_path = "/" if end is None else f"/week/{end}"
@@ -1960,7 +2043,7 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None):
             if host not in expected_hosts:
                 self.send_error(400)
                 return
-            if self.path not in {"/journals", "/reading-mark"}:
+            if self.path not in {"/journals", "/reading-mark", "/background-refresh"}:
                 self.send_error(404)
                 return
             origin = self.headers.get("Origin")
@@ -1982,6 +2065,13 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None):
                 return
             if not secrets.compare_digest(form.get("token", [""])[0].encode(), token.encode()):
                 self.send_error(403)
+                return
+            if self.path == "/background-refresh":
+                if background is None:
+                    self.send_error(404)
+                else:
+                    background.start()
+                    self.send_progress()
                 return
             if self.path == "/reading-mark":
                 try:
@@ -2110,7 +2200,7 @@ def is_running(url):
         return False
 
 
-def open_in_chrome(report, port):
+def open_in_chrome(report, port, state=DEFAULT_STATE_DIR, *, auto_refresh=True):
     url = f"http://127.0.0.1:{port}/"
     chrome_paths = []
     for var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
@@ -2121,9 +2211,11 @@ def open_in_chrome(report, port):
     if chrome is None:
         raise SystemExit(f"Chrome was not found in its standard locations. Open {url} in Chrome.")
     if not is_running(url):
-        command = [sys.executable, "-B", __file__, "--port", str(port)]
+        command = [sys.executable, "-B", __file__, "--port", str(port), "--state-dir", str(state)]
         if report:
             command += ["--report", str(report)]
+        if not auto_refresh:
+            command.append("--no-auto-refresh")
         proc = subprocess.Popen(
             command,
             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -2143,13 +2235,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, help="Open a particular report instead of the latest edition.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
+    parser.add_argument("--no-auto-refresh", action="store_true", help="Keep the reader's on-open collection disabled.")
     parser.add_argument("--open", action="store_true", help="Start the server as needed and open Chrome.")
     args = parser.parse_args()
     report = args.report.resolve() if args.report else None
     if args.open:
-        open_in_chrome(report, args.port)
+        open_in_chrome(report, args.port, args.state_dir.resolve(), auto_refresh=not args.no_auto_refresh)
     else:
-        serve(report, args.port)
+        serve(report, args.port, args.state_dir.resolve(), auto_refresh=not args.no_auto_refresh)
 
 
 if __name__ == "__main__":

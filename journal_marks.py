@@ -129,7 +129,6 @@ class ReadingMarks(ExitStack):
         if key in overviews:
             label, abstract = overviews[key]
             record.update(abstract=abstract, abstract_label=label)
-            return
         if not self.library:
             return
         row = self.library.execute("SELECT payload FROM papers WHERE journal=? AND doi=?",
@@ -138,6 +137,13 @@ class ReadingMarks(ExitStack):
             return
         paper = store.from_row(row[0])
         record.update(title=paper.title or record["title"], authors=paper.authors or record["authors"])
+        if paper.date or paper.registry_date or paper.rss_date:
+            record["basis"] = papers.article_date_basis(paper)
+        current_url = paper.publisher_url or ("https://doi.org/" + paper.doi if paper.doi else "")
+        if urlsplit(current_url).scheme in {"http", "https"} and urlsplit(current_url).hostname:
+            record["url"] = current_url
+        if key in overviews:
+            return
         old_label = record.get("abstract_label", "")
         old_abstract = record.get("abstract", "")
         old_kind = "snippet" if re.search(r"简介|摘要片段|source excerpt", old_label, re.I) else ""

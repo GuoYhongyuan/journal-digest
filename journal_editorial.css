@@ -695,6 +695,18 @@ summary {
 }
 .schedule-panel { border-top: var(--fine); margin-block: 1.3rem .9rem; padding-top: .7rem; }
 .schedule-panel ul { margin: .55rem 0; padding-inline-start: 1.2rem; font-size: .88rem; overflow-wrap: anywhere; }
+.collection-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .35rem 1rem;
+  margin-block: .55rem .65rem;
+  color: var(--muted);
+  font-size: .82rem;
+}
+.collection-line:empty, .collection-line [hidden] { display: none; }
+.collection-line a { color: inherit; text-underline-offset: .2em; }
+.collection-line a:hover { color: var(--accent); }
 .article-tools { border-block: var(--fine); padding-block: .7rem; margin-block: .7rem 1.15rem; }
 .article-tools + .journal-section { margin-top: clamp(1.3rem, 2.5vw, 2.4rem); }
 .article-tools form, .article-tool-actions {

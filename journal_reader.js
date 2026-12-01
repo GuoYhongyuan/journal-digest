@@ -26,6 +26,9 @@ function openLinkedSection() {
   if (hash === '#audit') {
     const audit = document.querySelector('details#audit');
     if (audit) audit.open = true;
+  } else if (hash === '#schedule') {
+    const schedule = document.querySelector('details#schedule');
+    if (schedule) schedule.open = true;
   } else if (hash.startsWith('#result-')) {
     const result = linkedResult();
     if (result?.dataset.readingStatus === 'hidden') return;
@@ -55,6 +58,65 @@ function openLinkedSection() {
 }
 openLinkedSection();
 window.addEventListener('hashchange', openLinkedSection);
+document.querySelector('[data-daily-collection]')?.addEventListener('click', () => {
+  document.querySelector('details#schedule')?.setAttribute('open', '');
+});
+
+(() => {
+  const node = document.querySelector('[data-background-status]');
+  if (!node) return;
+  const scheduled = document.querySelector('[data-daily-collection]');
+  const running = new Set(['queued', 'waiting', 'collecting', 'recovering']);
+  const loaded = (performance.timeOrigin || Date.now()) / 1000;
+  let timer;
+  function paint(state) {
+    if (scheduled && scheduled.textContent !== state.daily) scheduled.textContent = state.daily;
+    const count = state.total ? ' · ' + state.done + '/' + state.total + ' 刊完成' : '';
+    const messages = {
+      idle: '', queued: '后台更新已排队' + count,
+      waiting: '后台更新等待手动采集' + count,
+      collecting: '后台更新 ' + state.journal + count,
+      recovering: '后台补查往期周报', failed: '后台更新中断，可重新打开近期发文重试',
+      paused: '后台更新暂告一段落' + count
+        + (state.pending ? ' · ' + state.pending + ' 刊待补查' : '')
+        + (state.issue_pending ? ' · 有待补周报' : ''),
+      complete: state.updated > loaded ? '后台更新完成' + count : '',
+    };
+    const text = messages[state.phase] || '';
+    const fresh = state.updated > loaded;
+    if (node.dataset.message !== text || node.dataset.fresh !== String(fresh)) {
+      node.dataset.message = text;
+      node.dataset.fresh = String(fresh);
+      node.textContent = text;
+      if (fresh) {
+        const link = document.createElement('a');
+        link.href = window.location.href;
+        link.textContent = '加载新结果';
+        link.addEventListener('click', event => {
+          if (!event.ctrlKey && !event.metaKey && !event.shiftKey) {
+            event.preventDefault();
+            window.location.reload();
+          }
+        });
+        node.append(text ? ' · ' : '', link);
+      }
+      node.hidden = !text && !fresh;
+    }
+    clearTimeout(timer);
+    if (running.has(state.phase) || scheduled) timer = setTimeout(() => update(false), running.has(state.phase) ? 12000 : 60000);
+  }
+  async function update(start) {
+    try {
+      const response = await fetch('/background-refresh', start ? {method: 'POST', keepalive: true,
+        body: new URLSearchParams({token: node.dataset.backgroundStatus})} : {});
+      if (!response.ok) throw new Error('Background status unavailable');
+      paint(await response.json());
+    } catch {
+      timer = setTimeout(() => update(false), 30000);
+    }
+  }
+  update(true);
+})();
 
 (() => {
   const token = document.querySelector('meta[name="reading-token"]')?.content;
@@ -256,6 +318,7 @@ window.addEventListener('hashchange', openLinkedSection);
   const accessFilter = tools.querySelector('#article-access-filter');
   const titlesButton = tools.querySelector('#article-titles');
   const expandButton = tools.querySelector('#article-expand');
+  const clearButton = tools.querySelector('#article-clear');
   const summary = tools.querySelector('#article-summary');
   const empty = tools.querySelector('#article-no-results');
   const section = tools.closest('main').querySelector('[data-period-articles]');
@@ -282,7 +345,7 @@ window.addEventListener('hashchange', openLinkedSection);
 
   let titlesOnly = false;
   let filtering = false;
-  tools.querySelector('#oa-filter-label').hidden = !articles.some(record => record.accessStatus);
+  const hasAccess = articles.some(record => record.accessStatus);
   const openAccess = new Set(['publisher', 'diamond', 'gold', 'hybrid', 'green']);
   function matchesAccess(status, filter) {
     if (filter === 'oa') return openAccess.has(status);
@@ -335,6 +398,7 @@ window.addEventListener('hashchange', openLinkedSection);
         hidden ? ' · 已隐藏 ' + hidden + ' 条' : '');
     }
     filtering = active;
+    clearButton.hidden = !active && !titlesOnly;
     const primary = groups[0];
     const supplemental = groups.slice(1).filter(group => active && group.hits);
     const parts = [terms.length ? '期内文章 ' + primary.hits + ' 篇' :
@@ -352,14 +416,42 @@ window.addEventListener('hashchange', openLinkedSection);
     updateExpand();
   }
 
+  function readAddress() {
+    const params = new URLSearchParams(location.search);
+    search.value = (params.get('article_q') || '').slice(0, 160);
+    const oa = params.get('oa');
+    accessFilter.value = [...accessFilter.options].some(option => option.value === oa) ? oa : '';
+    tools.querySelector('#oa-filter-label').hidden = !hasAccess && !accessFilter.value;
+    hasAbstract.checked = params.get('full_abstract') === '1';
+    titlesOnly = params.get('titles') === '1';
+    refresh();
+  }
+
+  function storeAddress() {
+    const address = new URL(location.href);
+    for (const [key, value] of Object.entries({article_q: search.value, oa: accessFilter.value,
+      full_abstract: hasAbstract.checked ? '1' : '', titles: titlesOnly ? '1' : ''})) {
+      if (value) address.searchParams.set(key, value);
+      else address.searchParams.delete(key);
+    }
+    if (address.href !== location.href) history.replaceState(history.state, '', address);
+    refresh();
+  }
+
   tools.querySelector('form').addEventListener('submit', event => event.preventDefault());
-  search.addEventListener('input', refresh);
+  search.addEventListener('input', storeAddress);
   document.addEventListener('reading-mark-change', refresh);
-  hasAbstract.addEventListener('change', refresh);
-  accessFilter.addEventListener('change', refresh);
+  hasAbstract.addEventListener('change', storeAddress);
+  accessFilter.addEventListener('change', storeAddress);
   titlesButton.addEventListener('click', () => {
     titlesOnly = !titlesOnly;
-    refresh();
+    storeAddress();
+  });
+  clearButton.addEventListener('click', () => {
+    search.value = accessFilter.value = '';
+    hasAbstract.checked = titlesOnly = false;
+    storeAddress();
+    search.focus();
   });
   expandButton.addEventListener('click', () => {
     if (expandButton.disabled) return;
@@ -377,9 +469,10 @@ window.addEventListener('hashchange', openLinkedSection);
   for (const group of groups) {
     if (group.panel) group.panel.addEventListener('toggle', updateExpand);
   }
-  window.addEventListener('pageshow', () => window.setTimeout(refresh, 0));
+  window.addEventListener('pageshow', () => window.setTimeout(readAddress, 0));
+  window.addEventListener('popstate', readAddress);
   tools.hidden = false;
-  refresh();
+  readAddress();
 })();
 
 (() => {

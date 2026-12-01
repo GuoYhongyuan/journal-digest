@@ -1,7 +1,7 @@
 """Persistent, bounded article-page queue for manual and scheduled collections."""
 
-from collections import Counter
-from datetime import datetime, timedelta
+from collections import Counter, deque
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import journal_monitor_pilot as papers
@@ -15,6 +15,21 @@ def queue_counts(db, keys):
         "SELECT journal,count(*) FROM abstract_jobs GROUP BY journal"
     ) if key in awaiting}
 
+
+def summary(db, key):
+    counts = dict.fromkeys(("abstract", "dates", "authors"), 0)
+    next_due = ""
+    rows = db.execute("""SELECT p.payload,q.due_at FROM abstract_jobs q JOIN papers p
+        ON q.journal=p.journal AND q.record_key=p.doi WHERE q.journal=?""", (key,))
+    for raw, due in rows:
+        paper = store.from_row(raw)
+        counts["abstract"] += papers.abstract_rank(paper) < 3
+        counts["dates"] += web.needs_date_check(paper)
+        counts["authors"] += not paper.authors
+        next_due = min(next_due, due) if next_due else due
+    last_check = db.execute("""SELECT max(json_extract(payload,'$.abstract_checked_at'))
+        FROM papers WHERE journal=?""", (key,)).fetchone()[0] or ""
+    return {**counts, "next_due": next_due, "last_check": last_check}
 
 def queue_unverified_dates(db, keys, begin, end, stamp):
     keys = tuple(keys)
@@ -46,13 +61,20 @@ def work(db, keys, stamp, *, limit=24):
     with db:
         db.execute("BEGIN IMMEDIATE")
         cooling = dict(db.execute("SELECT host,until FROM abstract_cooldowns WHERE until>?", (stamp,)))
+        for name, until in db.execute("SELECT name,until FROM source_retry WHERE name LIKE 'host:%'"):
+            local_until = datetime.fromisoformat(until).astimezone(anchor.tzinfo).isoformat()
+            host = name.removeprefix("host:")
+            if datetime.fromisoformat(until) > anchor.astimezone(timezone.utc):
+                cooling[host] = max(cooling.get(host, ""), local_until)
+        fresh, backlog = deque(), deque()
+        recent = (anchor - timedelta(days=3)).isoformat()
         tasks = []
         per_host = Counter()
-        for journal, key, attempts, raw, first_seen in db.execute(f"""SELECT
-            q.journal,q.record_key,q.attempts,p.payload,p.first_seen
+        for journal, key, attempts, queued, raw, first_seen in db.execute(f"""SELECT
+            q.journal,q.record_key,q.attempts,q.queued_at,p.payload,p.first_seen
             FROM abstract_jobs AS q JOIN papers AS p ON q.journal=p.journal AND q.record_key=p.doi
             WHERE q.due_at<=? AND q.journal IN ({placeholders})
-            ORDER BY q.attempts,q.queued_at,q.journal,q.record_key
+            ORDER BY q.due_at,q.queued_at,q.journal,q.record_key
         """, (stamp, *keys)):
             paper = store.from_row(raw, first_seen)
             urls = web.article_candidates(paper)
@@ -60,12 +82,17 @@ def work(db, keys, stamp, *, limit=24):
             if urls and not ready:
                 continue
             host = ready[0] if ready else ""
+            bucket = fresh if not attempts and queued >= recent else backlog
+            bucket.append((host, journal, key, attempts, paper))
+        # Share the available slots between newly discovered papers and overdue ones.
+        first, second = (fresh, backlog) if anchor.date().toordinal() % 2 else (backlog, fresh)
+        while (first or second) and len(tasks) < limit * 3:
+            host, journal, key, attempts, paper = (first or second).popleft()
+            first, second = second, first
             if per_host[host] >= 6:
                 continue
             per_host[host] += 1
             tasks.append((journal, key, attempts, paper))
-            if len(tasks) == limit * 3:
-                break
         db.executemany("UPDATE abstract_jobs SET due_at=? WHERE journal=? AND record_key=?",
                        ((lease, journal, key) for journal, key, _, _ in tasks))
     blocked = {}
@@ -74,8 +101,10 @@ def work(db, keys, stamp, *, limit=24):
     with db:
         db.execute("BEGIN IMMEDIATE")
         for host, status in blocked.items():
+            persisted = db.execute("SELECT until FROM source_retry WHERE name=?", (f"host:{host}",)).fetchone()
             duration = timedelta(hours=6 if status == 429 else 36)
-            until = (anchor + duration).isoformat()
+            until = (datetime.fromisoformat(persisted[0]).astimezone(anchor.tzinfo).isoformat()
+                     if status == 429 and persisted else (anchor + duration).isoformat())
             db.execute("""INSERT INTO abstract_cooldowns VALUES (?,?)
                 ON CONFLICT(host) DO UPDATE SET until=max(abstract_cooldowns.until,excluded.until)
             """, (host, until))
