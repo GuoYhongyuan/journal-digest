@@ -847,12 +847,16 @@ def coverage_notice(doc, journals):
     return notice
 
 
+def schedule_time(value):
+    return f"{value.month:02d} 月 {value.day:02d} 日 {value.hour:02d}:{value.minute:02d}"
+
+
 def schedule_panel(doc, state):
     status = weekly.schedule_overview(state, datetime.now(weekly.BEIJING))
     shown = status["events"]
     panel = doc.new_tag("details", id="schedule", attrs={"class": "schedule-panel", "lang": "zh-CN", "translate": "no"})
     summary = doc.new_tag("summary")
-    planned = status["weekly_next"].strftime("%m 月 %d 日 %H:%M")
+    planned = schedule_time(status["weekly_next"])
     summary.string = (f"待补正式周报 · 截至 {status['missing'][-1]}"
                       if status["missing"] else "部分周报来源待补查" if status["partial"]
                       else f"定时收集与发布 · 下次周报 {planned}")
@@ -870,7 +874,7 @@ def schedule_panel(doc, state):
     for text_ in (
         daily_caption(status["daily_status"]),
         reused_label,
-        f"下次日采集 {status['daily_next']:%m 月 %d 日 %H:%M}（北京时间）",
+        f"下次日采集 {schedule_time(status['daily_next'])}（北京时间）",
         f"下次正式周报 {planned}（北京时间）",
         "本机需开机并保持 Windows 登录。休眠时能否准点运行取决于 Windows 唤醒设置。",
         (f"上次出报 {last['stamp'][:16].replace('T', ' ')} · 截至 {last['end']}"
