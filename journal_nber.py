@@ -5,7 +5,7 @@ import gzip
 import io
 import re
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from time import time
 from urllib.request import Request, urlopen
@@ -26,7 +26,7 @@ def official_text(filename):
     request = Request(DATA + filename, headers={
         "User-Agent": "JournalDigest/1.0", "Accept-Encoding": "gzip",
     })
-    with net.request(request.full_url), urlopen(request, timeout=20) as response:
+    with net.request(request.full_url), urlopen(request, timeout=35, context=net.ssl_context()) as response:
         stream = gzip.GzipFile(fileobj=response) if response.headers.get("Content-Encoding") == "gzip" else response
         with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
             yield text
@@ -93,8 +93,9 @@ def collect(start, end):
             abstract_kind="full" if abstract else "",
         ))
         papers.add_feed_record(records, record)
+    today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     earliest = min(row[1] for row in rows)
-    latest = max(row[1] for row in rows if row[1] <= date.today().isoformat())
+    latest = max((row[1] for row in rows if row[1] <= today), default="")
     expected = (end - timedelta(days=end.weekday())).isoformat()
     coverage = "window" if earliest <= first and latest >= expected else "snapshot"
     return SourceResult(records, LABEL, coverage)

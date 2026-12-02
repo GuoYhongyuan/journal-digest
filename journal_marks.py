@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import unicodedata
 from contextlib import ExitStack, closing
 from functools import cached_property
 from hashlib import sha256
@@ -125,10 +126,7 @@ class ReadingMarks(ExitStack):
                 language = row[1] or language
         return evidence, language
 
-    def refresh_metadata(self, record, key, overviews):
-        if key in overviews:
-            label, abstract = overviews[key]
-            record.update(abstract=abstract, abstract_label=label)
+    def refresh_metadata(self, record, key):
         if not self.library:
             return
         row = self.library.execute("SELECT payload FROM papers WHERE journal=? AND doi=?",
@@ -140,19 +138,21 @@ class ReadingMarks(ExitStack):
         if paper.date or paper.registry_date or paper.rss_date:
             record["basis"] = papers.article_date_basis(paper)
         current_url = paper.publisher_url or ("https://doi.org/" + paper.doi if paper.doi else "")
-        if urlsplit(current_url).scheme in {"http", "https"} and urlsplit(current_url).hostname:
+        try:
+            parsed = urlsplit(current_url)
+        except ValueError:
+            parsed = None
+        if parsed and parsed.scheme in {"http", "https"} and parsed.hostname:
             record["url"] = current_url
-        if key in overviews:
-            return
         old_label = record.get("abstract_label", "")
         old_abstract = record.get("abstract", "")
         old_kind = "snippet" if re.search(r"简介|摘要片段|source excerpt", old_label, re.I) else ""
         snapshot = papers.Paper("", "", "", abstract=old_abstract, abstract_source=old_label, abstract_kind=old_kind)
-        if (papers.abstract_rank(paper), len(paper.abstract)) > (papers.abstract_rank(snapshot), len(old_abstract)):
+        if paper.abstract and papers.abstract_rank(paper) >= papers.abstract_rank(snapshot):
             label = "来源简介 / 摘要片段" if paper.abstract_kind == "snippet" else "原文摘要"
             record.update(abstract=paper.abstract, abstract_label=" · ".join(filter(None, (label, paper.abstract_source))))
 
-    def change(self, record, expected, desired, overviews):
+    def change(self, record, expected, desired):
         record = validate(record)
         if desired not in STATES or expected not in STATES:
             raise ValueError("Invalid reading state")
@@ -176,20 +176,27 @@ class ReadingMarks(ExitStack):
                 previous = json.loads(payload)
                 record.update(abstract=previous["abstract"], abstract_label=previous["abstract_label"])
             if desired:
-                self.refresh_metadata(record, key, overviews)
+                self.refresh_metadata(record, key)
             db.executemany("DELETE FROM marks WHERE id=?", [(i,) for i, _ in related])
             if desired:
                 record["key"] = key
                 db.execute("INSERT INTO marks(journal,key,status,payload) VALUES (?,?,?,?)",
                            (journal, key, desired, json.dumps(record, ensure_ascii=False)))
 
-    def shelf(self, view, requested_page, size=30, *, overviews, journal_filter=""):
+    def shelf_record(self, raw):
+        record = json.loads(raw)
+        record["key"] = self.canonical(record["journal"], record["key"])
+        self.refresh_metadata(record, record["key"])
+        return record
+
+    def shelf(self, view, requested_page, size=30, *, journal_filter="", terms=()):
         counts = {"saved": 0, "hidden": 0}
-        ids, seen = [], set()
+        candidates, seen = [], set()
         journals = {}
         if self.reader:
-            for i, journal, key, status, name in self.reader.execute("""
-                SELECT id,journal,key,status,json_extract(payload,'$.name') FROM marks ORDER BY id DESC"""):
+            for i, journal, key, status, name, raw in self.reader.execute("""
+                SELECT id,journal,key,status,json_extract(payload,'$.name'), CASE WHEN ? THEN payload END
+                FROM marks ORDER BY id DESC""", (bool(terms),)):
                 identity = journal, self.canonical(journal, key)
                 if identity in seen:
                     continue
@@ -198,13 +205,20 @@ class ReadingMarks(ExitStack):
                 if journal_filter and journal_filter != journal:
                     continue
                 counts[status] += 1
-                if status == view:
-                    ids.append(i)
-        page = min(requested_page, max(1, (len(ids) + size - 1) // size)) if size else 1
-        selected = ids[(page - 1) * size:page * size] if size else ids
-        records = [json.loads(self.reader.execute("SELECT payload FROM marks WHERE id=?", (i,)).fetchone()[0])
-                   for i in selected]
-        for record in records:
-            record["key"] = self.canonical(record["journal"], record["key"])
-            self.refresh_metadata(record, record["key"], overviews)
-        return counts, records, page, bool(size and len(ids) > page * size), journals
+                if status != view:
+                    continue
+                if not terms:
+                    candidates.append(i)
+                    continue
+                record = self.shelf_record(raw)
+                fields = " ".join(record[field] for field in ("title", "authors", "key"))
+                normalized = unicodedata.normalize("NFKC", fields).lower()
+                if all(term in normalized for term in terms):
+                    candidates.append(record)
+        total = len(candidates)
+        page = min(requested_page, max(1, (total + size - 1) // size)) if size else 1
+        selected = candidates[(page - 1) * size:page * size] if size else candidates
+        records = (selected if terms else
+                   [self.shelf_record(self.reader.execute("SELECT payload FROM marks WHERE id=?", (i,)).fetchone()[0])
+                    for i in selected])
+        return counts, records, page, bool(size and total > page * size), journals

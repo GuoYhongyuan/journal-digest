@@ -1,6 +1,57 @@
-if (document.querySelector('[data-follow-collection]')) {
-  window.setTimeout(() => window.location.reload(), 3000);
+(() => {
+  const notice = document.querySelector('[data-manual-status]');
+  if (!notice) return;
+  const status = notice.querySelector('[role="status"]');
+  const startingText = status.textContent;
+  async function poll() {
+    try {
+      const response = await fetch(notice.dataset.manualStatus, {cache: 'no-store'});
+      if (response.status === 404) {
+        status.textContent = '采集记录已不可用。可前往往期档案查看手动采集记录。';
+        return;
+      }
+      if (!response.ok) throw new Error('Manual collection status unavailable');
+      const result = await response.json();
+      if (result.status === 'running') {
+        if (status.textContent !== startingText) status.textContent = startingText;
+        setTimeout(poll, 3000);
+        return;
+      }
+      const template = document.createElement('template');
+      template.innerHTML = result.notice;
+      const finished = template.content.querySelector('#collection-result');
+      const finishedStatus = finished.querySelector('[role="status"]');
+      status.textContent = finishedStatus.textContent;
+      finishedStatus.remove();
+      finished.querySelector('[data-load-collection]')?.addEventListener('click', () => window.location.reload());
+      notice.append(...finished.childNodes);
+      notice.removeAttribute('data-manual-status');
+    } catch {
+      status.textContent = '暂时无法读取手动采集状态，正在重试。';
+      setTimeout(poll, 5000);
+    }
+  }
+  setTimeout(poll, 3000);
+})();
+
+const articleFilterKeys = ['article_q', 'oa', 'full_abstract', 'titles'];
+
+function updateArticleRangeLinks() {
+  const filters = new URLSearchParams(location.search);
+  for (const link of document.querySelectorAll('a[data-article-range]')) {
+    const destination = new URL(link.href);
+    for (const key of articleFilterKeys) {
+      const value = filters.get(key);
+      if (value) destination.searchParams.set(key, value);
+      else destination.searchParams.delete(key);
+    }
+    link.href = destination.href;
+  }
 }
+
+updateArticleRangeLinks();
+window.addEventListener('pageshow', updateArticleRangeLinks);
+window.addEventListener('popstate', updateArticleRangeLinks);
 
 const articleGroups = ['period', 'index', 'pending', 'rss'];
 
@@ -67,11 +118,15 @@ document.querySelector('[data-daily-collection]')?.addEventListener('click', () 
   if (!node) return;
   const scheduled = document.querySelector('[data-daily-collection]');
   const running = new Set(['queued', 'waiting', 'collecting', 'recovering']);
+  const retryClock = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
   const loaded = (performance.timeOrigin || Date.now()) / 1000;
   let timer;
   function paint(state) {
     if (scheduled && scheduled.textContent !== state.daily) scheduled.textContent = state.daily;
     const count = state.total ? ' · ' + state.done + '/' + state.total + ' 刊完成' : '';
+    const retryAt = Date.parse(state.retry_at);
     const messages = {
       idle: '', queued: '后台更新已排队' + count,
       waiting: '后台更新等待手动采集' + count,
@@ -79,11 +134,13 @@ document.querySelector('[data-daily-collection]')?.addEventListener('click', () 
       recovering: '后台补查往期周报', failed: '后台更新中断，可重新打开近期发文重试',
       paused: '后台更新暂告一段落' + count
         + (state.pending ? ' · ' + state.pending + ' 刊待补查' : '')
+        + (Number.isFinite(retryAt) ? ' · ' + retryClock.format(retryAt) + ' 自动补查' : '')
         + (state.issue_pending ? ' · 有待补周报' : ''),
       complete: state.updated > loaded ? '后台更新完成' + count : '',
     };
     const text = messages[state.phase] || '';
     const fresh = state.updated > loaded;
+    node.dataset.phase = state.phase || '';
     if (node.dataset.message !== text || node.dataset.fresh !== String(fresh)) {
       node.dataset.message = text;
       node.dataset.fresh = String(fresh);
@@ -103,7 +160,10 @@ document.querySelector('[data-daily-collection]')?.addEventListener('click', () 
       node.hidden = !text && !fresh;
     }
     clearTimeout(timer);
-    if (running.has(state.phase) || scheduled) timer = setTimeout(() => update(false), running.has(state.phase) ? 12000 : 60000);
+    let delay = scheduled ? 60000 : 0;
+    if (running.has(state.phase)) delay = 12000;
+    else if (Number.isFinite(retryAt)) delay = Math.min(60000, Math.max(5000, retryAt - Date.now()));
+    if (delay) timer = setTimeout(() => update(false), delay);
   }
   async function update(start) {
     try {
@@ -142,16 +202,39 @@ document.querySelector('[data-daily-collection]')?.addEventListener('click', () 
   dismiss.type = 'button';
   dismiss.setAttribute('aria-label', '关闭标记提示');
   dismiss.textContent = '×';
-  dismiss.addEventListener('click', () => { toast.hidden = true; });
+  let hideTimer;
+  let fadeTimer;
+  function clearToastTimers() {
+    clearTimeout(hideTimer);
+    clearTimeout(fadeTimer);
+  }
+  function hideToast() {
+    clearToastTimers();
+    toast.classList.remove('is-visible');
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    fadeTimer = setTimeout(() => { toast.hidden = true; }, reduced ? 0 : 180);
+  }
+  function armToastAutoHide() {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(hideToast, 6000);
+  }
+  dismiss.addEventListener('click', hideToast);
+  toast.addEventListener('mouseenter', () => clearTimeout(hideTimer));
+  toast.addEventListener('mouseleave', () => { if (!toast.hidden) armToastAutoHide(); });
+  toast.addEventListener('focusin', () => clearTimeout(hideTimer));
+  toast.addEventListener('focusout', () => { if (!toast.hidden) armToastAutoHide(); });
   toast.append(message, undo, dismiss);
   document.body.append(toast);
   let reversal = null;
   let busy = false;
   function notify(text, action = null) {
     reversal = action;
+    clearToastTimers();
     toast.hidden = false;
     message.textContent = text;
     undo.hidden = !action;
+    requestAnimationFrame(() => toast.classList.add('is-visible'));
+    armToastAutoHide();
   }
 
   const searchResults = main.querySelector('#journal-search-results');
@@ -435,6 +518,7 @@ document.querySelector('[data-daily-collection]')?.addEventListener('click', () 
       else address.searchParams.delete(key);
     }
     if (address.href !== location.href) history.replaceState(history.state, '', address);
+    updateArticleRangeLinks();
     refresh();
   }
 
@@ -690,4 +774,69 @@ document.querySelector('[data-daily-collection]')?.addEventListener('click', () 
   }
   resumeEditor();
   window.addEventListener('pageshow', event => { if (event.persisted) resumeEditor(); });
+})();
+
+(() => {
+  const authorNodes = Array.from(document.querySelectorAll('.article-list > article > .authors'));
+  if (!authorNodes.length) return;
+  const observer = new ResizeObserver(entries => {
+    for (const {target: el} of entries) {
+      if (!el.clientHeight || el.dataset.expanded === 'true') continue;
+      const clipped = el.scrollHeight > el.clientHeight + 2;
+      if (clipped && !el.dataset.clamped) {
+        el.dataset.clamped = 'true';
+        el.tabIndex = 0;
+        el.setAttribute('role', 'button');
+        el.setAttribute('aria-expanded', 'false');
+        el.title = '点击展开全部作者';
+      } else if (!clipped && el.dataset.clamped) {
+        delete el.dataset.clamped;
+        el.removeAttribute('tabindex');
+        el.removeAttribute('role');
+        el.removeAttribute('aria-expanded');
+        el.removeAttribute('title');
+      }
+    }
+  });
+  function toggleAuthor(el) {
+    if (!el.dataset.clamped) return;
+    const expanded = el.dataset.expanded !== 'true';
+    if (expanded) el.dataset.expanded = 'true';
+    else delete el.dataset.expanded;
+    el.setAttribute('aria-expanded', String(expanded));
+    el.title = expanded ? '点击收起作者列表' : '点击展开全部作者';
+  }
+  for (const el of authorNodes) {
+    observer.observe(el);
+    el.addEventListener('click', () => toggleAuthor(el));
+    el.addEventListener('keydown', event => {
+      if (el.dataset.clamped && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        toggleAuthor(el);
+      }
+    });
+  }
+})();
+
+const readingJournalFilter = document.getElementById('reading-journal-filter');
+readingJournalFilter?.addEventListener('change', () => readingJournalFilter.form.requestSubmit());
+
+(() => {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'back-to-top';
+  button.setAttribute('aria-label', '返回顶部');
+  button.title = '返回顶部';
+  button.hidden = true;
+  button.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
+  document.body.append(button);
+  function sync() {
+    button.hidden = window.scrollY < 420;
+  }
+  window.addEventListener('scroll', sync, {passive: true});
+  button.addEventListener('click', () => {
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({top: 0, behavior: reduced ? 'auto' : 'smooth'});
+  });
+  sync();
 })();

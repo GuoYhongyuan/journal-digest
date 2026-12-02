@@ -1,5 +1,6 @@
 """Read public journal sources and verify article metadata against the expected record."""
 
+import base64
 import hashlib
 import http.client
 import ipaddress
@@ -10,8 +11,10 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from time import sleep
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies, proxy_bypass
 from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup
@@ -28,11 +31,17 @@ SOURCE_TYPES = {"website": "官网 / 卷期", "rss": "RSS"}
 def public_url(value):
     if not value or len(value) > 1500 or re.search(r"[\s\\]", value):
         raise ValueError("请填写有效的公开 HTTPS 链接。")
-    target = urlsplit(value)
+    try:
+        target = urlsplit(value)
+    except ValueError as error:
+        raise ValueError("请填写有效的公开 HTTPS 链接。") from error
     if (target.scheme != "https" or not target.hostname or target.username is not None
             or target.password is not None or target.port not in {None, 443}):
         raise ValueError("请填写无需登录的公开 HTTPS 链接。")
-    host = target.hostname.rstrip(".").encode("idna").decode("ascii").lower()
+    try:
+        host = target.hostname.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError as error:
+        raise ValueError("请填写可公开解析的期刊域名。") from error
     if "." not in host or not all(re.fullmatch(r"[a-z0-9-]+", piece) for piece in host.split(".")):
         raise ValueError("请填写可公开解析的期刊域名。")
     return urlunsplit(("https", host, target.path or "/", target.query, ""))
@@ -74,20 +83,68 @@ def cnki_rss_identity(paper):
     return "cnki-rss:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _validate_public_host(host):
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("期刊来源必须指向公网地址。")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if not ip.is_global or ip.is_multicast:
+        raise ValueError("期刊来源必须指向公网地址。")
+
+
 def _public_ips(host):
+    _validate_public_host(host)
     addresses = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
     checked = [ipaddress.ip_address(ip) for ip in addresses]
-    if not checked or any(not ip.is_global or ip.is_multicast for ip in checked):
+    if not checked or any(not ((ip.is_global and not ip.is_multicast) or (ip in _FAKE_IP_NET)) for ip in checked):
         raise ValueError("期刊来源必须指向公网地址。")
     return sorted(addresses, key=lambda ip: (":" in ip, ip))
+
+
+def _proxy_for(host):
+    proxies = getproxies()
+    raw = proxies.get("https") or proxies.get("all")
+    if not raw or proxy_bypass(host):
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urlsplit(raw)
+    if parsed.scheme in {"http", "https"} and parsed.hostname:
+        return parsed
+    return None
+
+
+def _connect_addresses(addresses, timeout, source_address):
+    last_error = None
+    for address in addresses:
+        try:
+            return socket.create_connection((address, 443), timeout, source_address)
+        except OSError as error:
+            last_error = error
+    raise last_error
 
 
 def fetch_public(value):
     """Bound downloads and validate the address actually connected to, including redirects."""
     url = public_url(value)
-    for _ in range(5):
-        with net.request(url):
-            destination, content = fetch_public_page(url)
+    for hop in range(8):
+        for attempt in range(2):
+            try:
+                with net.request(url, pace=(hop == 0 and attempt == 0)):
+                    destination, content = fetch_public_page(url)
+                break
+            except HTTPError:
+                raise
+            except (TimeoutError, OSError, http.client.HTTPException):
+                if attempt == 0:
+                    sleep(1.0)
+                    continue
+                raise
         if content is not None:
             return destination, content
         url = destination
@@ -96,12 +153,24 @@ def fetch_public(value):
 
 def fetch_public_page(url):
     target = urlsplit(url)
-    addresses = _public_ips(target.hostname)
-    with_connection = http.client.HTTPSConnection(target.hostname, timeout=6)
-    # Keep the hostname for TLS checks while connecting to the validated address.
-    with_connection._create_connection = lambda _address, timeout, source_address: socket.create_connection(
-        (addresses[0], 443), timeout, source_address
-    )
+    _validate_public_host(target.hostname)
+    proxy = _proxy_for(target.hostname)
+    context = net.ssl_context()
+    if proxy is not None:
+        port = proxy.port or (443 if proxy.scheme == "https" else 80)
+        with_connection = http.client.HTTPSConnection(proxy.hostname, port, timeout=15, context=context)
+        tunnel_headers = {}
+        if proxy.username is not None:
+            creds = f"{unquote(proxy.username)}:{unquote(proxy.password or '')}".encode("utf-8")
+            tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(creds).decode("ascii")
+        with_connection.set_tunnel(target.hostname, 443, headers=tunnel_headers or None)
+    else:
+        addresses = _public_ips(target.hostname)
+        with_connection = http.client.HTTPSConnection(target.hostname, timeout=15, context=context)
+        # Keep the hostname for TLS checks while connecting to a validated address.
+        with_connection._create_connection = lambda _address, timeout, source_address: _connect_addresses(
+            addresses, timeout, source_address
+        )
     try:
         destination = target.path + ("?" + target.query if target.query else "")
         with_connection.request("GET", destination, headers={
@@ -257,7 +326,11 @@ def article_metadata(page, url):
             if not isinstance(entry, dict):
                 continue
             kinds = entry.get("@type") or []
-            if recognized.intersection([kinds] if isinstance(kinds, str) else kinds):
+            if isinstance(kinds, str):
+                kinds = [kinds]
+            elif not isinstance(kinds, list):
+                kinds = []
+            if recognized.intersection(kind for kind in kinds if isinstance(kind, str)):
                 data = entry
                 break
         if data:
@@ -291,7 +364,10 @@ def article_metadata(page, url):
                 if re.match(r"^(?:[【［\[]\s*)?(?:摘\s*要|内容提要)\s*(?:[】］\]:：])", text):
                     abstract = text
                     break
-    abstract = re.sub(r"^(?:Abstract\b|[【［\[]?\s*(?:摘\s*要|内容提要))\s*[:：】］\]]?\s*", "", papers.plain(abstract), flags=re.I)
+    abstract = re.sub(
+        r"^(?:Abstract\b|[【［\[]?\s*(?:摘\s*要|内容提要))(?:\s*[】］\]])?\s*[:：]?\s*",
+        "", papers.plain(abstract), flags=re.I,
+    )
     online = papers.calendar_date(first(meta, "citation_online_date", "prism.onlinepublicationdate"))
     host = urlsplit(url).hostname
     if not online and (host == "www.nature.com" or host == "www.sciencedirect.com"):
@@ -314,6 +390,21 @@ def article_metadata(page, url):
     )
 
 
+def archive_covers(issue_dates, start, end):
+    """Extend a dated public index only while its publication cadence is still plausible."""
+    today = datetime.now(BEIJING).date()
+    dates = sorted({day for day in issue_dates if day <= today})
+    if not dates or dates[0] > start or end > today:
+        return False
+    latest = dates[-1]
+    if latest >= end:
+        return True
+    if len(dates) < 2:
+        return False
+    cadence = latest - dates[-2]
+    return cadence <= timedelta(days=62) and today - latest <= cadence
+
+
 def read_website(data, base, journal, start, end, *, test=False):
     page = BeautifulSoup(data, "lxml")
     meta = page_meta(page)
@@ -330,10 +421,13 @@ def read_website(data, base, journal, start, end, *, test=False):
         if day and anchor:
             url = urljoin(base, anchor["href"])
             if urlsplit(url).hostname == urlsplit(base).hostname:
-                window.append((date.fromisoformat(day.group()), url))
+                try:
+                    window.append((date.fromisoformat(day.group()), url))
+                except ValueError:
+                    continue
     if window:
         window.sort(reverse=True)
-        if window[-1][0] <= start and window[0][0] >= end:
+        if archive_covers((stamp for stamp, _ in window), start, end):
             coverage = "window"
         selected = window[:1] if test else [(stamp, url) for stamp, url in window if start <= stamp <= end]
         for stamp, url in selected:

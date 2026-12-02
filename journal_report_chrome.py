@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from hashlib import sha256
 from html import escape, unescape
 from http.client import HTTPException
@@ -39,21 +41,21 @@ import journal_refresh as refresh
 import journal_store as store
 import journal_web_sources as web
 import journal_weekly as weekly
-from journal_translation import ABSTRACT_OVERVIEWS
 
 DEFAULT_PORT = 8767
 ROOT = Path(__file__).resolve().parent
 DEFAULT_STATE_DIR = ROOT / "周报运行"
 STYLESHEET = ROOT / "journal_editorial.css"
 READER_ASSETS = {
-    "/assets/journal-reader.js": ROOT / "journal_reader.js",
-    "/assets/journal-theme.js": ROOT / "journal_theme.js",
+    "/assets/journal-reader.js": (ROOT / "journal_reader.js", "text/javascript; charset=utf-8"),
+    "/assets/journal-theme.js": (ROOT / "journal_theme.js", "text/javascript; charset=utf-8"),
+    "/assets/journal-editorial.css": (STYLESHEET, "text/css; charset=utf-8"),
 }
 THEMES = (
-    ("editorial", "编辑风格"),
-    ("soft-ui", "柔和界面"),
-    ("glassmorphism", "玻璃拟态"),
-    ("neo-brutalist-playful", "俏皮野兽派"),
+    ("editorial", "编辑", "编辑风格"),
+    ("soft-ui", "柔和", "柔和界面"),
+    ("glassmorphism", "玻璃", "玻璃拟态"),
+    ("neo-brutalist-playful", "野兽", "俏皮野兽派"),
 )
 REPORT_NAME = re.compile(r"(?:weekly|preview)-(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.html")
 ISSUE_PATH = re.compile(
@@ -62,6 +64,7 @@ ISSUE_PATH = re.compile(
 MANUAL_PATH = re.compile(
     r"/collect/(?P<id>" + manual.RUN_ID + r")(?:/journal/(?P<journal>" + catalog.JOURNAL_KEY + r"))?"
 )
+MANUAL_STATUS_PATH = re.compile(r"/collect/(?P<id>" + manual.RUN_ID + r")/status")
 RECENT_PATH = re.compile(
     r"/recent/(?P<days>7|14|15|21)(?:/(?P<end>\d{4}-\d{2}-\d{2}))?"
     r"(?:/journal/(?P<journal>" + catalog.JOURNAL_KEY + r"))?"
@@ -92,16 +95,36 @@ DATE_FIELDS = {
     "官网刊出日": "Issue publication date",
     chinese.CSSN_DATE_SOURCE: "Article posted on China Social Sciences Network",
 }
-TRANSLATION_CONTENT_OVERVIEWS = {
-    doi: ("Research overview",
-          "The study uses cryo-electron tomography to examine structures associated with "
-          "early transcription in the poxvirus core and their role in understanding viral transcription.")
-    for doi in ABSTRACT_OVERVIEWS
-}
 
 
 def heading(node, value):
     node.string = value
+
+
+NAV_ICONS = {
+    "issues": '<svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 6h5M5.5 9h5M5.5 11.5h3"/></svg>',
+    "reading": '<svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5h8a1 1 0 0 1 1 1v10.5l-5-3-5 3V3.5a1 1 0 0 1 1-1Z"/></svg>',
+    "archive": '<svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="1"/><path d="M3 5.5v7.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5M6.5 8.5h3"/></svg>',
+    "watch": '<svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/></svg>',
+}
+
+
+def empty_state(doc, text, *, css="empty-section", href="", link_label=""):
+    box = doc.new_tag("div", lang="zh-CN", translate="no", attrs={"class": f"empty-card {css}"})
+    icon = BeautifulSoup(
+        '<svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
+        "lxml",
+    ).svg
+    msg = doc.new_tag("p")
+    msg.string = text
+    box.extend([icon, msg])
+    if href and link_label:
+        cta = doc.new_tag("a", href=href, attrs={"class": "manage-button manage-secondary empty-cta"})
+        cta.string = link_label
+        box.append(cta)
+    return box
 
 
 def masthead(doc, active, current_path):
@@ -115,21 +138,35 @@ def masthead(doc, active, current_path):
                ("/history", "往期档案", "archive"), ("/journals", "管理期刊", "watch"))
     for href, label, icon in entries:
         anchor = doc.new_tag("a", href=href, attrs={"class": "main-link"})
-        anchor.append(doc.new_tag("i", attrs={"class": f"nav-icon icon-{icon}", "aria-hidden": "true"}))
+        anchor.append(BeautifulSoup(NAV_ICONS[icon], "lxml").svg)
         anchor.append(label)
         if href == active:
             anchor["aria-current"] = "page" if href == current_path else "location"
         navigation.append(anchor)
-    picker = doc.new_tag("label", attrs={"class": "theme-picker", "hidden": ""})
-    picker.append("界面风格")
-    select = doc.new_tag("select", id="journal-theme")
-    for value, name in THEMES:
-        option = doc.new_tag("option", value=value)
-        option.string = name
-        select.append(option)
-    picker.append(select)
+    picker = doc.new_tag("div", attrs={"class": "theme-picker", "role": "group",
+                                       "aria-label": "界面风格", "data-theme-picker": "", "hidden": ""})
+    label = doc.new_tag("span", attrs={"class": "theme-picker-label"})
+    label.string = "界面风格"
+    grid = doc.new_tag("div", attrs={"class": "theme-grid"})
+    for value, short_name, full_name in THEMES:
+        btn = doc.new_tag("button", type="button", attrs={
+            "class": "theme-option", "data-theme-choice": value,
+            "aria-pressed": "false", "title": full_name,
+        })
+        swatch = doc.new_tag("span", attrs={"class": "theme-swatch", "data-swatch": value, "aria-hidden": "true"})
+        btn.extend([swatch, short_name])
+        grid.append(btn)
+    picker.extend([label, grid])
     navigation.append(picker)
     return navigation
+
+
+def stylesheet_href():
+    try:
+        version = STYLESHEET.stat().st_mtime_ns
+    except OSError:
+        version = 0
+    return f"/assets/journal-editorial.css?v={version}"
 
 
 def apply_editorial_style(doc, marks=None):
@@ -144,11 +181,10 @@ def apply_editorial_style(doc, marks=None):
         skip.string = "跳至正文"
         nav.insert_before(skip)
     style = doc.head.find("style")
-    if style is None:
-        style = doc.new_tag("style")
-        doc.head.append(style)
-    style.string = STYLESHEET.read_text(encoding="utf-8-sig")
-    style.insert_before(doc.new_tag("script", src="/assets/journal-theme.js"))
+    if style is not None:
+        style.decompose()
+    doc.head.append(doc.new_tag("script", src="/assets/journal-theme.js"))
+    doc.head.append(doc.new_tag("link", rel="stylesheet", href=stylesheet_href()))
 
 
 def section_layout(doc, section, title, note, *, navigation=None,
@@ -166,9 +202,7 @@ def section_layout(doc, section, title, note, *, navigation=None,
     for child in list(section.children):
         listing.append(child.extract())
     if not listing.select_one("article"):
-        empty = doc.new_tag("p", attrs={"class": "empty-section"})
-        empty.string = empty_text
-        listing.append(empty)
+        listing.append(empty_state(doc, empty_text))
     section.append(label)
     section.append(listing)
 
@@ -451,9 +485,8 @@ def journal_index(doc, journals, issue_path):
     index.append(column_header)
 
     if not journals:
-        empty = doc.new_tag("p", attrs={"class": "archive-empty"})
-        empty.string = "本期没有监测期刊。"
-        index.append(empty)
+        index.append(empty_state(doc, "本期没有监测期刊。", css="archive-empty",
+                                 href="/journals#add-journal", link_label="前往添加期刊"))
         return index
 
     listing = doc.new_tag("ul", attrs={"class": "journal-index-list", "role": "list"})
@@ -505,8 +538,10 @@ def journal_index(doc, journals, issue_path):
                 denominator.string = "/" + ratio[2]
                 value.append(denominator)
                 if 0 <= collected <= total and total > 0:
+                    ratio_pct = collected / total
+                    band = "high" if ratio_pct >= 0.7 else "mid" if ratio_pct >= 0.3 else "low"
                     measures.append(doc.new_tag("meter", value=str(collected), max=str(total),
-                                                attrs={"class": "abstract-meter", "aria-hidden": "true"}))
+                                                attrs={"class": "abstract-meter", "data-ratio": band, "aria-hidden": "true"}))
             note = article_count_note(doc, entry) if metric == "articles" else None
             if note is not None:
                 measures.extend([" ", note])
@@ -625,12 +660,6 @@ def prepare_articles(doc, section, *, rss_mode="", marks=None, journal="", name=
         details = card.select_one("details:has(.abstract)")
         if details is not None:
             details.attrs.pop("open", None)
-        research_overview = TRANSLATION_CONTENT_OVERVIEWS.get(card.get("data-doi"))
-        if research_overview and details:
-            replacement = doc.new_tag("p", attrs={"class": "abstract"})
-            replacement.string = " — ".join(research_overview)
-            details.replace_with(replacement)
-        elif details:
             if is_chinese:
                 details["lang"] = "zh-CN"
                 details["translate"] = "no"
@@ -694,6 +723,8 @@ def range_switcher(doc, issue_path, journal, editions, query="", search_return=(
             elif query:
                 href = journal_search_url(href, query)
         link = doc.new_tag("a", href=href)
+        if journal:
+            link["data-article-range"] = ""
         if issue_path == path:
             link["aria-current"] = "page"
         link.string = label
@@ -829,8 +860,16 @@ def schedule_panel(doc, state):
     facts = doc.new_tag("ul")
     last = shown.get("published")
     complete = shown.get("complete")
+    reused = status["daily_status"]["reused"]
+    reused_label = ""
+    if reused:
+        first = datetime.fromisoformat(reused[0]).strftime("%m-%d %H:%M")
+        last_reused = datetime.fromisoformat(reused[-1]).strftime("%m-%d %H:%M")
+        span = first if first == last_reused else f"{first} 至 {last_reused}"
+        reused_label = f"最近日采集沿用 {len(reused)} 个来源 · 原检查时间 {span}"
     for text_ in (
         daily_caption(status["daily_status"]),
+        reused_label,
         f"下次日采集 {status['daily_next']:%m 月 %d 日 %H:%M}（北京时间）",
         f"下次正式周报 {planned}（北京时间）",
         "本机需开机并保持 Windows 登录。休眠时能否准点运行取决于 Windows 唤醒设置。",
@@ -875,11 +914,12 @@ def daily_caption(status):
 def background_line(doc, state, refresh_token, *, overview):
     node = doc.new_tag("div", attrs={"class": "collection-line", "lang": "zh-CN", "translate": "no"})
     if overview:
-        daily = doc.new_tag("a", href="#schedule", attrs={"data-daily-collection": ""})
+        daily = doc.new_tag("a", href="#schedule", attrs={"class": "status-pill", "data-daily-collection": ""})
         daily.string = daily_caption(weekly.daily_status(state, datetime.now(weekly.BEIJING)))
         node.append(daily)
     if refresh_token:
-        live = doc.new_tag("span", attrs={"data-background-status": refresh_token, "role": "status", "hidden": ""})
+        live = doc.new_tag("span", attrs={"class": "status-pill live-pill", "data-background-status": refresh_token,
+                                          "role": "status", "hidden": ""})
         node.append(live)
     return node
 
@@ -897,7 +937,7 @@ def run_problem_notice(doc, problem):
     return notice
 
 
-def latest_run_notice(doc, run, *, follow, return_path="", report_available=False):
+def latest_run_notice(doc, run, *, follow, return_path="", report_available=False, load_results=False):
     running = run["status"] == "running"
     notice = doc.new_tag("section", id="collection-result",
                          attrs={"class": "latest-collection", "lang": "zh-CN", "translate": "no",
@@ -908,9 +948,13 @@ def latest_run_notice(doc, run, *, follow, return_path="", report_available=Fals
     status.string = f'手动采集 {title} · {manual.RUN_LABELS[run["status"]]}'
     notice.append(status)
     if running and follow:
-        notice["data-follow-collection"] = ""
+        notice["data-manual-status"] = f'/collect/{run["id"]}/status'
+    if load_results and run["status"] in {"complete", "partial"}:
+        load = doc.new_tag("button", type="button", attrs={"class": "manage-button", "data-load-collection": ""})
+        load.string = "加载本次结果"
+        notice.append(load)
     if run["status"] == "partial":
-        status.string += " · 可用结果已更新"
+        status.string += " · 有可用结果" if load_results else " · 可用结果已更新"
         if report_available:
             snapshot = doc.new_tag("a", href=f'/collect/{run["id"]}#audit')
             snapshot.string = "查看本次采集明细"
@@ -926,10 +970,11 @@ def latest_run_notice(doc, run, *, follow, return_path="", report_available=Fals
                 listing.append(item)
             details.extend([summary, listing])
             notice.append(details)
-        dismiss = doc.new_tag("a", href=return_path)
-        dismiss.string = "关闭提示"
-        notice.append(dismiss)
-    elif not running:
+        if return_path:
+            dismiss = doc.new_tag("a", href=return_path, attrs={"data-article-range": ""})
+            dismiss.string = "关闭提示"
+            notice.append(dismiss)
+    elif run["status"] not in {"running", "complete"}:
         if run.get("message"):
             status.string += f' · {run["message"]}'
         link = doc.new_tag("a", href="/history?manual_page=1#manual-history")
@@ -1097,6 +1142,7 @@ def build_reading_page(report, issue_path="/", journal=None, *, runs=None, run_n
     if uses_ranges and editions is None:
         editions = weekly_editions(runs.state) if runs is not None else (None, None)
     content = []
+    bg_line = None
     if uses_ranges:
         ranges = range_switcher(doc, issue_path, journal, editions, query, search_return)
         if recent_scope and journal is None:
@@ -1108,7 +1154,7 @@ def build_reading_page(report, issue_path="/", journal=None, *, runs=None, run_n
         else:
             content.append(ranges)
         if runs is not None and rolling and (journal is None or refresh_token and journal in journals):
-            content.append(background_line(doc, runs.state, refresh_token, overview=journal is None))
+            bg_line = background_line(doc, runs.state, refresh_token, overview=journal is None)
     current_path = journal_path(issue_path, journal) if journal else issue_path
     if snapshot_run and (recent_path := manual_recent_path(snapshot_run)):
         nav = doc.new_tag("nav", attrs={"class": "range-switcher", "aria-label": "采集快照导航",
@@ -1248,6 +1294,8 @@ def build_reading_page(report, issue_path="/", journal=None, *, runs=None, run_n
     main.append(header)
     issue_header(doc, header, title, issue_path, current_path, period_title,
                  journal if journal in journals else None, search_return)
+    if bg_line is not None and bg_line.contents:
+        header.select_one(".issue-meta").append(bg_line)
     if journal is None:
         header.h1.attrs.update(lang="zh-CN", translate="no")
         counts = [int(entry.articles) for entry in journals.values() if entry.articles.isdecimal()]
@@ -1313,13 +1361,34 @@ def archive_report(state, week_end):
     return path
 
 
+@lru_cache(maxsize=128)
+def archive_summary(path, _fingerprint):
+    try:
+        doc = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml")
+    except (OSError, ValueError):
+        return 0, 0, False
+    rows = doc.select('section[aria-label="两周统计"] tbody tr')
+    articles = 0
+    partial = False
+    for row in rows:
+        cells = row.find_all("td", recursive=False)
+        if len(cells) >= 2 and (text := cells[1].get_text(strip=True)).isdigit():
+            articles += int(text)
+        if row.get("data-coverage-status") in {"partial", "failed", "incomplete"}:
+            partial = True
+    return articles, len(rows), partial
+
+
 def build_history_page(state, runs=None, *, manual_page=None):
     reports = []
     published, _ = weekly_editions(state)
     for item in (state / "reports").glob("weekly-*.html"):
         match = REPORT_NAME.fullmatch(item.name)
         if match and weekly.valid_report(item):
-            reports.append((date.fromisoformat(match.group(2)), date.fromisoformat(match.group(1)), item == published))
+            info = item.stat()
+            summary = archive_summary(item, (info.st_size, info.st_mtime_ns))
+            reports.append((date.fromisoformat(match.group(2)), date.fromisoformat(match.group(1)),
+                            item == published, summary))
 
     doc = BeautifulSoup("""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1329,7 +1398,7 @@ def build_history_page(state, runs=None, *, manual_page=None):
     doc.main.append(schedule_panel(doc, state))
     if reports:
         listing = doc.new_tag("ul", attrs={"class": "archive-list", "aria-label": "往期周报"})
-        for end, start, latest in sorted(reports, reverse=True):
+        for end, start, latest, (articles, n_journals, has_partial) in sorted(reports, reverse=True):
             row = doc.new_tag("li", id=f"week-{end.isoformat()}")
             anchor = doc.new_tag("a", href=f"/week/{end.isoformat()}")
             year = doc.new_tag("span", attrs={"class": "archive-year"})
@@ -1342,16 +1411,20 @@ def build_history_page(state, runs=None, *, manual_page=None):
             period.append(start_date)
             period.append(" – ")
             period.append(end_date)
+            stats_parts = [f"{articles} 篇", f"{n_journals} 本期刊"]
+            if has_partial:
+                stats_parts.append("部分待补")
+            stats = doc.new_tag("span", attrs={"class": "archive-stats"})
+            stats.string = " · ".join(stats_parts)
             arrow = doc.new_tag("span", attrs={"class": "row-arrow", "aria-hidden": "true"})
             arrow.string = "→"
-            anchor.extend([year, period, arrow])
+            anchor.extend([year, period, stats, arrow])
             row.append(anchor)
             listing.append(row)
         doc.main.append(listing)
     else:
-        message = doc.new_tag("p", attrs={"class": "archive-empty"})
-        message.string = "正式周报发布后，可以在这里查看更早的期次。"
-        doc.main.append(message)
+        doc.main.append(empty_state(doc, "正式周报发布后，可以在这里查看更早的期次。",
+                                    css="archive-empty", href="/recent/7", link_label="查看近期发文"))
     if runs is not None:
         history = doc.new_tag("details", id="manual-history",
                               attrs={"class": "manual-history", "lang": "zh-CN", "translate": "no"})
@@ -1411,13 +1484,17 @@ CATALOG_NOTICES = {
 }
 
 
-def catalog_action(token, action, field, value, label, style=""):
+def catalog_action(token, action, field, value, label, style="", *, extra_fields=None):
+    hidden = "".join(
+        f'<input type="hidden" name="{escape(k, quote=True)}" value="{escape(v, quote=True)}">'
+        for k, v in (extra_fields or {}).items() if v
+    )
     return (
         '<form method="post" action="/journals">'
         f'<input type="hidden" name="token" value="{escape(token, quote=True)}">'
         f'<input type="hidden" name="action" value="{action}">'
         f'<input type="hidden" name="{field}" value="{escape(value, quote=True)}">'
-        f'<button class="manage-button {style}" type="submit">{label}</button></form>'
+        f'{hidden}<button class="manage-button {style}" type="submit">{label}</button></form>'
     )
 
 
@@ -1605,6 +1682,23 @@ value="test-source">测试来源</button>{save}</div>
 </form>{feedback}{preview}</div></details>"""
 
 
+def watch_status_html(current):
+    indicator = journal_indicator(current["status"], last_success=current["last_success"],
+                                  verified_span=current["verified_span"], scope="上次采集")
+    failed = len(current.get("failed") or ())
+    if failed:
+        label = f"{failed} 源失败"
+    elif current["last_success"]:
+        try:
+            stamp = datetime.fromisoformat(current["last_success"]).astimezone(weekly.BEIJING)
+            label = stamp.strftime("%m-%d %H:%M")
+        except ValueError:
+            label = current["last_success"][5:16].replace("T", " ")
+    else:
+        label = store.STATUS_LABELS.get(current["status"], "尚未采集")
+    return f'<span class="watch-status-wrap">{indicator}<span class="watch-status-text">{escape(label)}</span></span>'
+
+
 def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="",
                        selected=None, days="7", collect_error="", source_key="", source_values=None,
                        source_test=None, source_error="", order_error=""):
@@ -1628,10 +1722,8 @@ def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="
             shortcut = f'<a href="/journals?journal={escape(journal.key, quote=True)}#collect-now">采集此刊…</a>'
             settings = f'<a href="{escape(source_address(source=journal.key), quote=True)}">采集来源</a>'
             current = health[journal.key]
-            indicator = journal_indicator(current["status"], last_success=current["last_success"],
-                                          verified_span=current["verified_span"], scope="上次采集")
             active_rows.append(catalog_row(journal, f'<div class="manage-actions">{shortcut}{settings}{control}</div>',
-                                           indicator, sortable=True))
+                                           watch_status_html(current), sortable=True))
         else:
             control = catalog_action(token, "restore", "key", journal.key, "恢复监测", "manage-secondary")
             inactive_rows.append(catalog_row(journal, control))
@@ -1641,9 +1733,16 @@ def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="
         matches = []
         try:
             matches = catalog.search_journals(query, journals)
+        except catalog.UnknownCNKILinkError as exc:
+            error = str(exc)
+            source_panel_html = source_form(
+                token, None, None,
+                {"title": exc.title, "kind": "rss", "url": exc.url},
+                None, "", opened=True,
+            )
         except catalog.CatalogError as exc:
             error = str(exc)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, HTTPException):
             error = "期刊索引查询暂时失败，请稍后重试。"
 
         rows = []
@@ -1653,7 +1752,7 @@ def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="
             configure = f'<a href="{escape(source_link, quote=True)}">配置采集来源</a>'
             if journal and journal.active:
                 control = f'<div class="manage-actions"><span class="manage-meta">已在监测</span>{configure}</div>'
-            elif journal:
+            elif journal and not (candidate.rss_code and journal.rss_code != candidate.rss_code):
                 control = catalog_action(token, "restore", "key", journal.key, "恢复监测")
             elif candidate.availability in {"lookup", "unverified"}:
                 caption = "国内目录已收录" if candidate.availability == "lookup" else "索引暂时无法核验"
@@ -1663,7 +1762,10 @@ def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="
             else:
                 issn = (catalog.normalize_issn(query) if catalog.ISSN_FORMAT.fullmatch(catalog.issn_text(query))
                         else candidate.issns[0])
-                add_button = catalog_action(token, "add", "issn", issn, "加入监测")
+                add_button = catalog_action(
+                    token, "add", "issn", issn, "加入监测",
+                    extra_fields={"rss_code": candidate.rss_code} if candidate.rss_code else None,
+                )
                 caption = "知网 RSS 订阅" if candidate.rss_code else (
                     "官网采集" if candidate.key in catalog.LOCAL_SOURCE_LABELS else "已匹配索引期刊记录"
                 )
@@ -1703,18 +1805,18 @@ def build_catalog_page(state, token, *, query="", saved="", error="", rss_issn="
 <details id="add-journal" class="manage-tool"{search_open}>
 <summary>添加期刊</summary>
 <form method="get" action="/journals#add-journal" class="manage-search-form">
-<label for="journal-query">期刊名或 ISSN</label>
+<label for="journal-query">期刊名、ISSN 或知网期刊链接</label>
 <div><input type="search" id="journal-query" name="q" value="{escape(query[:160], quote=True)}"
-placeholder="例如 Journal of Urban Management" maxlength="160" required>
+placeholder="例如 中国工业经济、1006-480X 或知网链接" maxlength="160" required>
 <button class="manage-button" type="submit">搜索</button></div>
 </form>
-<p class="manage-meta">可按中文刊名或 ISSN 搜索。结果会标明期刊的采集来源状态。</p>
+<p class="manage-meta">可按中文刊名、英文刊名、ISSN 搜索，或直接粘贴知网期刊链接自动识别。</p>
 {feedback if query else ""}{results}</details>
 {collection_form(active_journals, token, selected, days, collect_error)}
 </div>
+{source_panel_html}
 {order_notice}{sorting}{active_list}{inactive}
 </section>
-{source_panel_html}
 </main></body></html>""", "lxml")
     doc.main.insert(0, masthead(doc, "/journals", "/journals"))
     if active_journals:
@@ -1723,21 +1825,22 @@ placeholder="例如 Journal of Urban Management" maxlength="160" required>
     return str(doc).encode("utf-8")
 
 
-def reading_list_url(view="saved", journal="", page=1, *, download=False):
+def reading_list_url(view="saved", journal="", page=1, *, query="", download=False):
     params = {}
     if view == "hidden" and not download:
         params["view"] = view
     if journal:
         params["journal"] = journal
+    if query:
+        params["q"] = query
     if page > 1 and not download:
         params["page"] = page
     path = "/reading-list.csv" if download else "/reading-list"
     return path + ("?" + urlencode(params) if params else "")
 
 
-def reading_list_csv(marks, journal):
-    _, records, _, _, _ = marks.shelf("saved", 1, size=None, overviews=TRANSLATION_CONTENT_OVERVIEWS,
-                                     journal_filter=journal)
+def reading_list_csv(marks, journal, query=""):
+    _, records, _, _, _ = marks.shelf("saved", 1, size=None, journal_filter=journal, terms=search_terms(query))
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(("题名", "作者", "期刊", "DOI", "文章链接", "日期依据"))
@@ -1749,9 +1852,9 @@ def reading_list_csv(marks, journal):
     return output.getvalue().encode("utf-8-sig")
 
 
-def build_reading_list(marks, view, requested_page, journal=""):
-    counts, records, page, more, journals = marks.shelf(view, requested_page, overviews=TRANSLATION_CONTENT_OVERVIEWS,
-                                                       journal_filter=journal)
+def build_reading_list(marks, view, requested_page, journal="", query=""):
+    counts, records, page, more, journals = marks.shelf(view, requested_page, journal_filter=journal,
+                                                        terms=search_terms(query))
     doc = BeautifulSoup("""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>待精读 · 期刊周报</title></head>
 <body><main class="reading-main"><header class="issue-head"><h1 lang="zh-CN" translate="no">阅读清单</h1>
@@ -1761,13 +1864,13 @@ def build_reading_list(marks, view, requested_page, journal=""):
     nav = doc.new_tag("nav", attrs={"class": "range-switcher", "aria-label": "阅读清单分组",
                                     "lang": "zh-CN", "translate": "no"})
     for key, title in (("saved", "待精读"), ("hidden", "已隐藏")):
-        link = doc.new_tag("a", href=reading_list_url(key, journal))
+        link = doc.new_tag("a", href=reading_list_url(key, journal, query=query))
         link.string = f"{title}（{counts[key]}）"
         if key == view:
             link["aria-current"] = "page"
         nav.append(link)
     doc.main.append(nav)
-    if journals or journal:
+    if journals or journal or query:
         toolbar = doc.new_tag("div", attrs={"class": "reading-list-tools", "lang": "zh-CN", "translate": "no"})
         form = doc.new_tag("form", action="/reading-list", method="get")
         if view == "hidden":
@@ -1783,54 +1886,88 @@ def build_reading_list(marks, view, requested_page, journal=""):
             if key == journal:
                 option["selected"] = ""
             select.append(option)
+        search_box = doc.new_tag("input", type="search", id="reading-search", attrs={
+            "name": "q", "value": query, "placeholder": "搜索题名、作者或 DOI", "maxlength": "160",
+            "autocomplete": "off", "aria-label": "搜索阅读清单",
+        })
         button = doc.new_tag("button", type="submit", attrs={"class": "manage-button manage-secondary"})
-        button.string = "筛选"
-        form.extend([label, select, button])
+        button.string = "搜索"
+        form.extend([label, select, search_box, button])
         toolbar.append(form)
+        if query:
+            clear = doc.new_tag("a", href=reading_list_url(view, journal))
+            clear.string = "清除关键词"
+            toolbar.append(clear)
         if view == "saved" and counts["saved"]:
-            export = doc.new_tag("a", href=reading_list_url(journal=journal, download=True))
-            export.string = "导出待精读 CSV"
+            export = doc.new_tag("a", href=reading_list_url(journal=journal, query=query, download=True))
+            export.string = "导出匹配结果 CSV" if query else "导出待精读 CSV"
             toolbar.append(export)
         doc.main.append(toolbar)
     if not records:
-        empty = doc.new_tag("p", lang="zh-CN", translate="no", attrs={"class": "empty-section"})
-        if journal:
-            empty.string = "所选期刊在此清单中暂无文章。"
+        if query and counts[view]:
+            doc.main.append(empty_state(doc, "此清单中没有匹配当前关键词的文章。"))
+        elif journal:
+            doc.main.append(empty_state(doc, "所选期刊在此清单中暂无文章。"))
+        elif view == "saved":
+            doc.main.append(empty_state(doc, "在文章旁点击“待精读”，就能在这里继续阅读。",
+                                        href="/recent/7", link_label="浏览近期发文"))
         else:
-            empty.string = "在文章旁点击“待精读”，就能在这里继续阅读。" if view == "saved" else "还没有隐藏的文章。"
-        doc.main.append(empty)
+            doc.main.append(empty_state(doc, "还没有隐藏的文章。"))
     listing = doc.new_tag("div", attrs={"class": "article-list"})
     for record in records:
         card = doc.new_tag("article")
+        is_chinese = bool(catalog.HAN.search(record["title"]))
         heading_ = doc.new_tag("h3")
         if record["url"]:
             link = doc.new_tag("a", href=record["url"])
             link.string = record["title"]
+            if is_chinese:
+                link["lang"] = "zh-CN"
+                link["translate"] = "no"
             heading_.append(link)
         else:
             heading_.string = record["title"]
+            if is_chinese:
+                heading_["lang"] = "zh-CN"
+                heading_["translate"] = "no"
         card.append(heading_)
         if badge := article_access_badge(doc, record, marks):
             card.append(badge)
         for css, value in (("authors", record["authors"]), ("metadata", " · ".join(filter(None, (record["name"], record["basis"]))))):
             if value:
-                line = doc.new_tag("p", attrs={"class": css})
+                line = doc.new_tag("p", attrs={"class": css, "translate": "no"})
                 line.string = value
                 card.append(line)
         if record["abstract"]:
-            details = doc.new_tag("details")
-            summary = doc.new_tag("summary")
+            details = doc.new_tag("details", attrs={"class": "article-abstract"})
+            summary = doc.new_tag("summary", lang="zh-CN", translate="no")
             summary.string = record["abstract_label"] or "摘要"
             paragraph = doc.new_tag("p", attrs={"class": "abstract"})
             paragraph.string = record["abstract"]
+            if is_chinese or (catalog.HAN.search(record["abstract"]) and not access.english(record["title"], record.get("language", ""))):
+                details["lang"] = "zh-CN"
+                details["translate"] = "no"
             details.extend([summary, paragraph])
             card.append(details)
         marks.decorate(card, {k: v for k, v in record.items() if k not in {"abstract", "abstract_label"}})
         listing.append(card)
     doc.main.append(listing)
-    add_pager(doc, doc.main, page, more, lambda n: reading_list_url(view, journal, n))
+    add_pager(doc, doc.main, page, more, lambda n: reading_list_url(view, journal, n, query=query))
     apply_editorial_style(doc, marks)
     return str(doc).encode("utf-8")
+
+
+def parse_query(query_string, *, keep_blank_values=False):
+    return parse_qs(query_string, keep_blank_values=keep_blank_values, max_num_fields=32)
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refresh=True):
@@ -1845,9 +1982,21 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
             pass
 
         def send_page(self, body_expected):
-            if self.path == "/background-refresh":
+            if self.path == "/health":
                 if self.headers.get("Host", "").lower() not in expected_hosts:
                     self.send_error(400)
+                    return
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Journal-Digest", "chrome-reading")
+                self.end_headers()
+                return
+            manual_status = MANUAL_STATUS_PATH.fullmatch(self.path)
+            if manual_status or self.path == "/background-refresh":
+                if self.headers.get("Host", "").lower() not in expected_hosts:
+                    self.send_error(400)
+                elif manual_status:
+                    self.send_manual_status(manual_status["id"], body_expected)
                 elif background is None:
                     self.send_error(404)
                 else:
@@ -1859,7 +2008,26 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
         def send_progress(self, *, body_expected=True):
             progress = background.status()
             progress["daily"] = daily_caption(weekly.daily_status(state, datetime.now(weekly.BEIJING)))
-            body = json.dumps(progress, ensure_ascii=False).encode("utf-8")
+            self.send_json(progress, body_expected)
+
+        def send_manual_status(self, run_id, body_expected):
+            try:
+                run = runs.get(run_id)
+            except FileNotFoundError:
+                self.send_error(404)
+                return
+            except (OSError, ValueError):
+                self.send_error(503)
+                return
+            data = {"status": run["status"]}
+            if run["status"] != "running":
+                doc = BeautifulSoup("", "lxml")
+                data["notice"] = str(latest_run_notice(doc, run, follow=False, load_results=True,
+                                                      report_available=runs.report_path(run_id).is_file()))
+            self.send_json(data, body_expected)
+
+        def send_json(self, data, body_expected):
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1886,23 +2054,31 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
             management = path == "/journals"
             try:
                 if path in READER_ASSETS:
-                    body = READER_ASSETS[path].read_bytes()
+                    asset_path, content_type = READER_ASSETS[path]
+                    body = asset_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                    self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store")
+                    cache_control = ("public, max-age=31536000, immutable"
+                                     if path.endswith(".css") and query_string.startswith("v=") else "no-store")
+                    self.send_header("Cache-Control", cache_control)
                     self.end_headers()
                     if body_expected:
                         self.wfile.write(body)
                     return
                 elif path in {"/reading-list", "/reading-list.csv"}:
-                    params = parse_qs(query_string, max_num_fields=4)
+                    try:
+                        params = parse_query(query_string)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     journal_filter = params.get("journal", [""])[0]
+                    query = " ".join(params.get("q", [""])[0][:160].split())
                     if journal_filter and not re.fullmatch(catalog.JOURNAL_KEY, journal_filter):
                         self.send_error(400)
                         return
                     if path == "/reading-list.csv":
-                        exported = reading_list_csv(marks, journal_filter)
+                        exported = reading_list_csv(marks, journal_filter, query)
                         self.send_response(200)
                         self.send_header("Content-Type", "text/csv; charset=utf-8")
                         self.send_header("Content-Disposition", 'attachment; filename="reading-list.csv"')
@@ -1913,9 +2089,13 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
                             self.wfile.write(exported)
                         return
                     view = "hidden" if params.get("view") == ["hidden"] else "saved"
-                    body = build_reading_list(marks, view, page_number(params, "page"), journal_filter)
+                    body = build_reading_list(marks, view, page_number(params, "page"), journal_filter, query)
                 elif path == "/journals":
-                    params = parse_qs(query_string, keep_blank_values=True, max_num_fields=8)
+                    try:
+                        params = parse_query(query_string, keep_blank_values=True)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     source_issn = params.get("issn", [""])[0]
                     body = build_catalog_page(state, token, query=params.get("q", [""])[0],
                                               saved=params.get("saved", [""])[0], rss_issn=params.get("rss", [""])[0],
@@ -1923,7 +2103,11 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
                                               source_key=params.get("source", [""])[0],
                                               source_values={"issn": source_issn} if source_issn else None)
                 elif path == "/collect":
-                    params = parse_qs(query_string, keep_blank_values=True, max_num_fields=8)
+                    try:
+                        params = parse_query(query_string, keep_blank_values=True)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     key = params.get("journal", ["all"])[0]
                     self.redirect(f'/journals?{urlencode({"journal": key})}#collect-now')
                     return
@@ -1939,14 +2123,22 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
                         self.redirect(run_location(run))
                         return
                 elif path == "/history":
-                    params = parse_qs(query_string, max_num_fields=8)
+                    try:
+                        params = parse_query(query_string)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     manual_page = page_number(params, "manual_page") if "manual_page" in params else None
                     body = build_history_page(state, runs, manual_page=manual_page)
                 elif rss_route and rss_route["journal"]:
                     cutoff = rss_route["end"]
                     if cutoff and (not papers.calendar_date(cutoff) or cutoff > datetime.now(weekly.BEIJING).date().isoformat()):
                         raise FileNotFoundError(path)
-                    params = parse_qs(query_string, max_num_fields=8)
+                    try:
+                        params = parse_query(query_string)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     body = build_rss_snapshot_page(state, rss_route["journal"], path.removesuffix("/rss"),
                                                   history=params.get("view") == ["history"],
                                                   page=page_number(params, "page"), marks=marks,
@@ -1976,7 +2168,11 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
                     journal = route["journal"] if route else None
                     issue_path = f"/recent/{days}" + (f"/{requested_end}" if requested_end else "")
                     recent, (begin, finish) = weekly.render_recent(state, end, days)
-                    params = parse_qs(query_string, keep_blank_values=True, max_num_fields=8)
+                    try:
+                        params = parse_query(query_string, keep_blank_values=True)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     requested = params.get("run", [None])[0]
                     query = " ".join(params.get("q", [""])[0][:160].split()) if journal is None else ""
                     return_context = search_context(params, journal) if journal else ("", "")
@@ -2076,8 +2272,7 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
             if self.path == "/reading-mark":
                 try:
                     with reading.ReadingMarks(state, marks_path, token) as marks:
-                        marks.change(json.loads(form["record"][0]), form["previous"][0], form["status"][0],
-                                     TRANSLATION_CONTENT_OVERVIEWS)
+                        marks.change(json.loads(form["record"][0]), form["previous"][0], form["status"][0])
                 except (ValueError, KeyError):
                     self.send_error(400, "Invalid reading mark")
                 except reading.MarkConflict:
@@ -2102,7 +2297,7 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
                 else:
                     self.redirect("/journals?saved=order-saved#watch-ordering")
                 return
-            if length > 4096:
+            if length > 16384:
                 self.send_error(400)
                 return
             if action in {"collect", "retry-source"}:
@@ -2154,7 +2349,7 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
             error = ""
             try:
                 if action == "add":
-                    catalog.add_journal(state, form.get("issn", [""])[0])
+                    catalog.add_journal(state, form.get("issn", [""])[0], rss_code=form.get("rss_code", [""])[0])
                     saved = "added"
                 elif action == "add-rss":
                     catalog.add_rss_journal(state, form.get("issn", [""])[0], form.get("rss_url", [""])[0])
@@ -2187,14 +2382,15 @@ def serve(report, port, state=DEFAULT_STATE_DIR, *, marks_path=None, auto_refres
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-    with ThreadingHTTPServer(("127.0.0.1", port), ReportHandler) as server:
+    with LocalHTTPServer(("127.0.0.1", port), ReportHandler) as server:
         server.serve_forever()
 
 
 def is_running(url):
     client = build_opener(ProxyHandler({}))
+    target = url.rstrip("/") + "/health"
     try:
-        with client.open(Request(url, method="HEAD"), timeout=0.8) as response:
+        with client.open(Request(target, method="HEAD"), timeout=1.5) as response:
             return response.getheader("X-Journal-Digest") == "chrome-reading"
     except (URLError, TimeoutError):
         return False
@@ -2202,14 +2398,6 @@ def is_running(url):
 
 def open_in_chrome(report, port, state=DEFAULT_STATE_DIR, *, auto_refresh=True):
     url = f"http://127.0.0.1:{port}/"
-    chrome_paths = []
-    for var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        folder = os.environ.get(var)
-        if folder:
-            chrome_paths.append(Path(folder) / "Google" / "Chrome" / "Application" / "chrome.exe")
-    chrome = next((path for path in chrome_paths if path.is_file()), None)
-    if chrome is None:
-        raise SystemExit(f"Chrome was not found in its standard locations. Open {url} in Chrome.")
     if not is_running(url):
         command = [sys.executable, "-B", __file__, "--port", str(port), "--state-dir", str(state)]
         if report:
@@ -2222,12 +2410,20 @@ def open_in_chrome(report, port, state=DEFAULT_STATE_DIR, *, auto_refresh=True):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        for _ in range(20):
+        for _ in range(50):
             if is_running(url) or proc.poll() is not None:
                 break
             time.sleep(0.2)
         if not is_running(url):
             raise SystemExit(f"The journal report could not start at {url}.")
+    chrome_paths = []
+    for var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        folder = os.environ.get(var)
+        if folder:
+            chrome_paths.append(Path(folder) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    chrome = next((path for path in chrome_paths if path.is_file()), None)
+    if chrome is None:
+        raise SystemExit(f"Chrome was not found in its standard locations. The server is running; open {url} in your browser.")
     subprocess.Popen([str(chrome), url])
 
 

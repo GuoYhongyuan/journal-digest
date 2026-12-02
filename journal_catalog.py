@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
@@ -15,6 +16,7 @@ from urllib.error import HTTPError
 import journal_chinese as chinese
 import journal_cnki_rss as cnki_rss
 import journal_monitor_pilot as sources
+import journal_net as net
 import journal_web_sources as web
 
 CATALOG_DB = "journal_catalog.sqlite3"
@@ -32,6 +34,15 @@ class CatalogError(ValueError):
     """A watchlist operation with a user-facing error message."""
 
 
+class UnknownCNKILinkError(CatalogError):
+    """Raised when a CNKI link points to a valid journal whose ISSN is not in the directory."""
+
+    def __init__(self, message, title="", url=""):
+        super().__init__(message)
+        self.title = title
+        self.url = url
+
+
 @dataclass(frozen=True)
 class Journal:
     key: str
@@ -45,6 +56,7 @@ class Journal:
     rss_code: str = ""
     web_sources: tuple[web.Source, ...] = ()
     indexed: bool = True
+    archive_url: str = ""
 
 
 BUILT_INS = (
@@ -98,8 +110,8 @@ def read_rows(db):
         for key, kind, url in db.execute("SELECT journal,kind,url FROM journal_sources ORDER BY rowid"):
             configured.setdefault(key, []).append(web.Source(kind, url))
     return tuple(Journal(key, title, tuple(json.loads(issns)), publisher, bool(active),
-                         rss_code=code or DEFAULT_RSS.get(key, ""), web_sources=tuple(configured.get(key, ())),
-                         indexed=bool(track_index))
+                         rss_code=code or ("" if configured.get(key) else DEFAULT_RSS.get(key, "")),
+                         web_sources=tuple(configured.get(key, ())), indexed=bool(track_index))
                  for key, title, issns, publisher, active, code, track_index in db.execute(
                      f"SELECT key, title, issns, publisher, active, {rss}, {indexed} FROM journals ORDER BY {ordering}"
                  ))
@@ -235,24 +247,26 @@ def openalex_journals(query, issn=None):
 def discover(query, issn=None):
     results = []
     failure = None
-    for provider in (crossref_journals, openalex_journals):
-        try:
-            matches = provider(query, issn)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            failure = error
-            continue
-        for journal in matches:
-            if issn and issn not in journal.issns:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(provider, query, issn) for provider in (crossref_journals, openalex_journals)]
+        for job in jobs:
+            try:
+                matches = job.result()
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                failure = error
                 continue
-            existing = find_issns(results, journal.issns)
-            if existing:
-                results[results.index(existing)] = replace(
-                    existing, issns=tuple(sorted(set(existing.issns) | set(journal.issns))),
-                    publisher=existing.publisher or journal.publisher,
-                    aliases=tuple(dict.fromkeys((*existing.aliases, journal.title, *journal.aliases))),
-                )
-            else:
-                results.append(journal)
+            for journal in matches:
+                if issn and issn not in journal.issns:
+                    continue
+                existing = find_issns(results, journal.issns)
+                if existing:
+                    results[results.index(existing)] = replace(
+                        existing, issns=tuple(sorted(set(existing.issns) | set(journal.issns))),
+                        publisher=existing.publisher or journal.publisher,
+                        aliases=tuple(dict.fromkeys((*existing.aliases, journal.title, *journal.aliases))),
+                    )
+                else:
+                    results.append(journal)
     if not results and failure:
         raise failure
     return results
@@ -265,8 +279,19 @@ def chinese_directory():
     for item in payload["journals"]:
         issn = normalize_issn(item["issn"])
         key = f"issn-{issn.replace('-', '').lower()}"
-        by_issn[issn] = Journal(key, item["title"], (issn,), "", aliases=tuple(item["aliases"]),
-                               directory_source=item["source"], availability="lookup")
+        cnki_code = (item.get("cnki_code") or "").strip().upper()
+        archive_url = (item.get("archive_url") or "").strip()
+        publisher = item.get("publisher", "")
+        has_source = bool(cnki_code or archive_url or key in LOCAL_SOURCE_LABELS)
+        by_issn[issn] = Journal(
+            key, item["title"], (issn,), publisher,
+            aliases=tuple(item.get("aliases") or ()),
+            directory_source=item["source"],
+            availability="ready" if has_source else "lookup",
+            rss_code=cnki_code,
+            indexed=not has_source,
+            archive_url=archive_url,
+        )
     return by_issn, payload["sources"]
 
 
@@ -286,23 +311,42 @@ def with_chinese_title(journal):
 
 
 def lookup_issn(issn):
-    journal = find_issns(LOCAL_JOURNALS, (issn,)) or next(iter(discover(issn, issn)), None)
+    directory, _ = chinese_directory()
+    local = find_issns(LOCAL_JOURNALS, (issn,))
+    if local:
+        return with_chinese_title(local)
+    entry = directory.get(issn)
+    if entry and entry.availability == "ready":
+        return entry
+    journal = next(iter(discover(issn, issn)), None)
     return with_chinese_title(journal) if journal else None
 
 
-def candidate_for_issn(issn, watchlist):
+def candidate_for_issn(issn, watchlist, *, probe_cnki=True):
     directory, _ = chinese_directory()
     entry = directory.get(issn)
     saved = find_issns(watchlist, (issn,))
     if saved:
         return with_chinese_title(saved)
+    if entry and entry.availability == "ready":
+        return entry
     try:
         match = lookup_issn(issn)
     except (OSError, ValueError, KeyError, TypeError):
         if entry is None:
             raise
-        return replace(entry, availability="unverified")
-    return match or (replace(entry, availability="unavailable") if entry else None)
+        match = None
+        fallback = "unverified"
+    else:
+        fallback = "unavailable"
+    if match is None and entry is not None and probe_cnki:
+        try:
+            probed = cnki_rss.probe_code(entry.title, entry.aliases)
+        except (net.Deferred, OSError, ValueError, KeyError, TypeError):
+            probed = ""
+        if probed:
+            return replace(entry, rss_code=probed, availability="ready", indexed=False)
+    return match or (replace(entry, availability=fallback) if entry else None)
 
 
 def title_matches(journal, key, *, exact=False):
@@ -314,6 +358,26 @@ def search_journals(query, catalog):
     query = " ".join(unicodedata.normalize("NFKC", query).split())
     if not query or len(query) > 160:
         raise CatalogError("请输入 1 至 160 个字符的期刊名，或输入 ISSN。")
+    if code := cnki_rss.extract_code(query):
+        try:
+            channel_title, _ = cnki_rss.inspect_feed(code)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise CatalogError(f"无法读取该知网期刊订阅（{code}）：{error}") from error
+        title_k = sources.title_key(channel_title)
+        directory, _ = chinese_directory()
+        for candidate in (*catalog, *LOCAL_JOURNALS, *directory.values()):
+            if title_matches(candidate, title_k, exact=True):
+                enriched = with_chinese_title(candidate)
+                saved = find_issns(catalog, enriched.issns)
+                if saved and saved.active:
+                    return [with_chinese_title(saved)]
+                base = saved or enriched
+                return [replace(with_chinese_title(base), rss_code=code, availability="ready", indexed=False)]
+        raise UnknownCNKILinkError(
+            f"已识别知网期刊《{channel_title or code}》，但内置名录暂未收录其 ISSN，请在下方“配置采集来源”补充 ISSN 后保存。",
+            title=channel_title,
+            url=cnki_rss.feed_url(code),
+        )
     if ISSN_FORMAT.fullmatch(issn_text(query)):
         candidate = candidate_for_issn(normalize_issn(query), catalog)
         return [candidate] if candidate else []
@@ -332,9 +396,15 @@ def search_journals(query, catalog):
         directory, _ = chinese_directory()
         local = [journal for journal in directory.values()
                  if title_matches(journal, key) and not find_issns(results, journal.issns)]
+        local.sort(key=lambda j: (0 if j.availability == "ready" else 1,
+                                  0 if sources.title_key(j.title).startswith(key) else 1, len(j.title)))
         exact = [journal for journal in local if title_matches(journal, key, exact=True)]
         if exact:
-            return [candidate_for_issn(journal.issns[0], catalog) for journal in exact[:6]]
+            targets = exact[:6]
+            if len(targets) == 1:
+                return [candidate_for_issn(targets[0].issns[0], catalog)]
+            with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                return list(pool.map(lambda j: candidate_for_issn(j.issns[0], catalog), targets))
         if local or results:
             return [*results, *local][:12]
     for remote in discover(query):
@@ -347,9 +417,30 @@ def search_journals(query, catalog):
     return results
 
 
-def add_journal(state, value):
+def add_journal(state, value, *, rss_code=""):
     issn = normalize_issn(value)
-    journal = find_issns(read_catalog(state), (issn,)) or lookup_issn(issn)
+    code = (rss_code or "").strip().upper()
+    existing = find_issns(read_catalog(state), (issn,))
+    if code:
+        if not re.fullmatch(cnki_rss.CODE, code):
+            raise CatalogError("期刊订阅代码格式无效。")
+        directory, _ = chinese_directory()
+        dir_entry = directory.get(issn)
+        journal = existing or find_issns(LOCAL_JOURNALS, (issn,)) or dir_entry
+        if journal is None:
+            raise CatalogError("名录未收录这个 ISSN，请先通过“配置采集来源”补充。")
+        journal = with_chinese_title(journal)
+        if journal.key not in BUILT_IN_KEYS and journal.key not in LOCAL_SOURCE_LABELS:
+            if not (dir_entry and dir_entry.rss_code == code):
+                try:
+                    cnki_rss.feed_papers(code, (journal.title, *journal.aliases))
+                except (OSError, ValueError) as error:
+                    raise CatalogError(str(error)) from error
+            journal = replace(journal, rss_code=code, indexed=False)
+    elif existing and existing.indexed:
+        journal = existing
+    else:
+        journal = lookup_issn(issn) or existing
     if journal is None:
         raise CatalogError("这个 ISSN 暂无可用采集来源。可以回到搜索查看国内期刊目录。")
     save_journal(state, journal)
@@ -386,8 +477,9 @@ def write_journal(db, journal):
         raise CatalogError("这个 RSS 已关联其他刊号，请核对刊名和 ISSN。")
     if existing:
         issns = tuple(sorted(set(existing.issns) | set(journal.issns)))
-        db.execute("UPDATE journals SET active=1, issns=?, rss_code=? WHERE key=?",
-                   (json.dumps(issns), journal.rss_code or existing.rss_code, existing.key))
+        db.execute("UPDATE journals SET active=1, issns=?, rss_code=?, indexed=? WHERE key=?",
+                   (json.dumps(issns), journal.rss_code or existing.rss_code,
+                    int(False if journal.rss_code else (existing.indexed or journal.indexed)), existing.key))
         return existing.key
     db.execute("""INSERT INTO journals (key,title,issns,publisher,active,rss_code,indexed,sort_position)
                   VALUES (?,?,?,?,1,?,?,(SELECT COALESCE(MAX(sort_position),0)+1 FROM journals))""",
@@ -402,14 +494,21 @@ def inspect_web_source(state, issn, title, kind, url, *, today):
     directory, _ = chinese_directory()
     journal = (find_issns(read_catalog(state), (issn,)) or find_issns(LOCAL_JOURNALS, (issn,)) or directory.get(issn))
     if journal is None:
-        title = " ".join(title.split())
+        title = sources.plain(title)
         if not title or len(title) > 160:
             raise CatalogError("名录未收录这个刊号。请输入期刊全称，供页面核对。")
-        journal = replace(source_journal(title, (issn,), ""), indexed=False)
+        created = source_journal(title, (issn,), "")
+        if created is None:
+            raise CatalogError("请输入有效的期刊全称，供页面核对。")
+        journal = replace(created, indexed=False)
     elif journal.availability == "lookup" and journal.key not in LOCAL_SOURCE_LABELS:
         journal = replace(journal, indexed=False)
     journal = with_chinese_title(journal)
-    config = web.Source(kind, web.public_url(url.strip()))
+    raw_url = url.strip()
+    if cnki_code := cnki_rss.extract_code(raw_url):
+        kind = "rss"
+        raw_url = cnki_rss.feed_url(cnki_code)
+    config = web.Source(kind, web.public_url(raw_url))
     result = web.read_source(config, journal, today - timedelta(days=20), today, test=True)
     return journal, config, result
 
@@ -447,44 +546,36 @@ def works_url(issns, start, end, *, rows=500, cursor=None, registration=False):
     return sources.query_url(CROSSREF_WORKS, **parameters)
 
 
-def crossref_papers(issns, start, end):
+def crossref_papers(issns, start, end, *, page_size=500):
+    def read_page(cursor):
+        return crossref_message(works_url(issns, start, end, rows=page_size, cursor=cursor), "work-list")
+
     records = {}
     seen = set()
-    cursor = "*"
-    page_size = 500
-    expected = None
-    while cursor:
-        message = crossref_message(works_url(issns, start, end, rows=page_size, cursor=cursor), "work-list")
-        if expected is None:
-            expected = message["total-results"]
-        items = message["items"]
-        for work in items:
-            doi = sources.identifier(work["DOI"])
-            if doi in seen or not set(issns).intersection(work.get("ISSN") or []):
-                raise ValueError("Crossref returned a duplicate DOI or a different journal ISSN.")
-            seen.add(doi)
-            paper = sources.cr_paper(doi, work)
-            begin, finish = start.isoformat(), end.isoformat()
-            if (any(begin <= value <= finish for value in (paper.online_date, paper.issue_date, paper.index_date))
-                    or sources.registry_candidate_in_window(paper, begin, finish)):
-                records[doi] = paper
-        if len(seen) >= expected or len(items) < page_size:
-            break
-        cursor = message.get("next-cursor")
-    if len(seen) != expected:
-        raise ValueError("Crossref result count and unique DOI count differ.")
+    begin, finish = start.isoformat(), end.isoformat()
+    for work in sources.crossref_items(read_page, page_size):
+        doi = sources.identifier(work.get("DOI"))
+        if not doi or doi in seen or not set(issns).intersection(work.get("ISSN") or []):
+            continue
+        seen.add(doi)
+        paper = sources.cr_paper(doi, work)
+        if (any(begin <= value <= finish for value in (paper.online_date, paper.issue_date, paper.index_date))
+                or sources.registry_candidate_in_window(paper, begin, finish)):
+            records[doi] = paper
     return records
 
 
 def crossref_registration(issns, start, end):
     """Use recent registrations as a discovery signal, never as publication dates."""
-    message = crossref_message(works_url(issns, start, end, rows=500, registration=True), "work-list")
+    def read_page(cursor):
+        return crossref_message(works_url(issns, start, end, cursor=cursor, registration=True), "work-list")
+
     begin, finish = start.isoformat(), end.isoformat()
     records, seen = {}, set()
-    for work in message["items"]:
-        doi = sources.identifier(work["DOI"])
-        if doi in seen or not set(issns).intersection(work.get("ISSN") or []):
-            raise ValueError("Crossref returned a duplicate DOI or a different journal ISSN.")
+    for work in sources.crossref_items(read_page, 500):
+        doi = sources.identifier(work.get("DOI"))
+        if not doi or doi in seen or not set(issns).intersection(work.get("ISSN") or []):
+            continue
         seen.add(doi)
         paper = sources.cr_paper(doi, work)
         if (any(begin <= value <= finish for value in (paper.online_date, paper.issue_date, paper.index_date))

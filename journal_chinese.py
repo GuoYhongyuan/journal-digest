@@ -1,7 +1,9 @@
 """Official public issue sources for Chinese-language journals."""
 
+import json
 import re
 from datetime import date, timedelta
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 
@@ -10,11 +12,27 @@ from bs4 import BeautifulSoup
 import journal_monitor_pilot as sources
 from journal_web_sources import article_url
 
+
+def _directory_archives():
+    path = Path(__file__).with_name("journal_cn_directory.json")
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    archives = {}
+    for item in payload.get("journals", ()):
+        url = (item.get("archive_url") or "").strip()
+        issn = (item.get("issn") or "").replace("-", "").strip().lower()
+        if url and issn:
+            archives[f"issn-{issn}"] = url
+    return archives
+
+
 ISSUE_ARCHIVES = {
     "issn-10000585": "https://www.dlyj.ac.cn/CN/archive_by_issues",
     "issn-10008462": "https://www.jjdl.com.cn/CN/archive_by_issues",
     "issn-10077588": "https://www.resci.cn/CN/archive_by_issues",
     "issn-10003037": "https://www.jnr.ac.cn/CN/archive_by_issues",
+    **_directory_archives(),
 }
 CSSN_ISSUES = "https://www.cssn.cn/dkzgxp/zgxp_zgshkx/"
 CSSN_LATEST = "https://ncpssd.cn/journal/details?gch=81908X&langType=1&nav=1"
@@ -47,7 +65,12 @@ def cssn_articles(start, end):
                 title = anchor.get_text(" ", strip=True)
                 if not title or re.match(r"^《中国社会科学》\s*\d{4}年第\d+期目录", title):
                     continue
-                published = date.fromisoformat(stamp.get_text(strip=True))
+                raw_date = stamp.get_text(" ", strip=True)
+                date_match = re.search(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", raw_date)
+                iso = sources.calendar_date(date_match.group() if date_match else raw_date)
+                if not iso:
+                    continue
+                published = date.fromisoformat(iso)
                 if not start <= published <= end:
                     continue
                 url = urljoin(issue_url, anchor["href"])

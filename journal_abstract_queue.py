@@ -118,6 +118,9 @@ def work(db, keys, stamp, *, limit=24):
                 paper = store.upsert(db, journal, paper, stamp, observed=False)
             if not store.needs_abstract(paper):
                 db.execute("DELETE FROM abstract_jobs WHERE journal=? AND record_key=?", (journal, paper.key))
+                if paper.key != key:
+                    db.execute("DELETE FROM abstract_jobs WHERE journal=? AND record_key=? AND due_at=?",
+                               (journal, key, lease))
                 continue
             if tried:
                 attempts += 1
@@ -125,6 +128,12 @@ def work(db, keys, stamp, *, limit=24):
                    timedelta(days=2) if paper.abstract_status == "no_link" else timedelta(minutes=30))
             host_due = [cooling.get(urlsplit(url).hostname, "") for url in web.article_candidates(paper)]
             expiry = max((anchor + gap).isoformat(), min(host_due, default=""))
-            db.execute("UPDATE abstract_jobs SET due_at=?,attempts=? WHERE journal=? AND record_key=? AND due_at=?",
-                       (expiry, attempts, journal, paper.key, lease))
+            if paper.key == key:
+                db.execute("UPDATE abstract_jobs SET due_at=?,attempts=? WHERE journal=? AND record_key=? AND due_at=?",
+                           (expiry, attempts, journal, paper.key, lease))
+            else:
+                db.execute("DELETE FROM abstract_jobs WHERE journal=? AND record_key=? AND due_at=?",
+                           (journal, key, lease))
+                db.execute("""UPDATE abstract_jobs SET due_at=max(due_at,?), attempts=max(attempts,?)
+                    WHERE journal=? AND record_key=?""", (expiry, attempts, journal, paper.key))
     return checked, recovered

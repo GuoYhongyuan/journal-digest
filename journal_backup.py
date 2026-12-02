@@ -67,6 +67,8 @@ def check_pointer(root, names):
     if "latest.json" not in names:
         return
     pointer = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    if not isinstance(pointer, dict) or not isinstance(pointer.get("file"), str):
+        raise ValueError("latest.json 格式无效，请在采集和出报完成后重试")
     if f"reports/{pointer['file']}" not in names:
         raise ValueError("最新一期周报不在备份中，请在采集和出报完成后重试")
 

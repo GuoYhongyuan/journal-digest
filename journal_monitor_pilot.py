@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+import http.client
 import json
 import re
 import unicodedata
@@ -225,8 +226,25 @@ def add_feed_record(records, paper):
 def fetch(url):
     request = Request(url, headers={"User-Agent": "JournalMonitorPilot/1.0", "Accept-Encoding": "identity"})
     net.authorize_openalex(request)
-    with net.request(url), urlopen(request, timeout=20) as response:
-        return response.read()
+    delays = (1.5, 3.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            with net.request(url, pace=attempt == 0), urlopen(request, timeout=35, context=net.ssl_context()) as response:
+                return response.read()
+        except HTTPError as error:
+            if (
+                attempt < len(delays)
+                and error.code in {500, 502, 503, 504}
+                and not (error.headers and error.headers.get("Retry-After"))
+            ):
+                sleep(delays[attempt])
+                continue
+            raise
+        except (TimeoutError, URLError, OSError, http.client.HTTPException):
+            if attempt < len(delays):
+                sleep(delays[attempt])
+                continue
+            raise
 
 
 def fetch_json(url):
@@ -237,66 +255,125 @@ def query_url(base, **parameters):
     return base + "?" + urlencode(parameters)
 
 
-def cr_url(issn, field, start=START, end=END, rows=300):
-    return query_url(
-        f"https://api.crossref.org/journals/{issn}/works",
+def cr_url(issn, field, start=START, end=END, rows=300, *, cursor=None):
+    params = dict(
         filter=f"type:journal-article,from-{field}:{start},until-{field}:{end}",
         rows=rows,
         select=CROSSREF_FIELDS,
     )
+    if cursor is not None:
+        params["cursor"] = cursor
+    return query_url(f"https://api.crossref.org/journals/{issn}/works", **params)
 
 
-def oa_url(issn, start=START, end=END):
-    return query_url(
-        "https://api.openalex.org/works",
+def oa_url(issn, start=START, end=END, *, page=None):
+    params = dict(
         filter=f"primary_location.source.issn:{issn},from_publication_date:{start},to_publication_date:{end}",
         per_page=200,
         select=OA_FIELDS,
     )
+    if page is not None:
+        params["page"] = page
+    return query_url("https://api.openalex.org/works", **params)
+
+
+def crossref_items(read_page, rows):
+    """Traverse raw result pages before filtering and deduplicating DOIs."""
+    cursor = "*"
+    expected = received = 0
+    pages = set()
+    for _ in range(100):
+        message = read_page(cursor)
+        items = message["items"]
+        expected = max(expected, message.get("total-results", len(items)))
+        next_cursor = message.get("next-cursor")
+        if items:
+            signature = (cursor, tuple(item.get("DOI") for item in items))
+            if signature in pages:
+                raise ValueError("Crossref 分页未前进，无法确认查询覆盖范围。")
+            pages.add(signature)
+        received += len(items)
+        yield from items
+        if not items or not next_cursor or len(items) < rows and received >= expected:
+            if received < expected:
+                raise ValueError(f"Crossref 分页提前结束，仅返回 {received}/{expected} 条原始记录。")
+            return
+        cursor = next_cursor
+    raise ValueError("Crossref 查询达到分页上限，无法确认查询覆盖范围。")
 
 
 def crossref(issn, field, start=START, end=END, rows=300):
-    data = fetch_json(cr_url(issn, field, start, end, rows))
-    if data.get("status") != "ok" or data.get("message-type") != "work-list":
-        raise ValueError("Crossref did not return a work list.")
-    message = data["message"]
-    records = {identifier(x["DOI"]): x for x in message["items"]}
-    if len(records) != message["total-results"] or len(records) != len(message["items"]):
-        raise ValueError("Crossref result count and unique DOI count differ.")
+    def read_page(cursor):
+        data = fetch_json(cr_url(issn, field, start, end, rows, cursor=cursor))
+        if data.get("status") != "ok" or data.get("message-type") != "work-list":
+            raise ValueError("Crossref did not return a work list.")
+        return data["message"]
+
+    records = {}
+    for item in crossref_items(read_page, rows):
+        if doi := identifier(item.get("DOI")):
+            records.setdefault(doi, item)
     return records
 
 
-def openalex(issn, start=START, end=END):
-    data = fetch_json(oa_url(issn, start, end))
-    raw = data["results"]
-    records = {identifier(x["doi"]): x for x in raw if x.get("doi")}
-    if len(raw) != data["meta"]["count"] or len(records) != sum(bool(x.get("doi")) for x in raw):
+def openalex(issn, start=START, end=END, *, page=None):
+    records, raw_count, total = openalex_page(issn, start, end, page=page)
+    if page is None and raw_count < total:
         raise ValueError("OpenAlex sample must fit on one page and have unique DOIs.")
-    for record in records.values():
-        source = (record.get("primary_location") or {}).get("source") or {}
-        if issn not in (source.get("issn") or []):
-            raise ValueError("OpenAlex journal ISSN did not match.")
     return records
 
 
-def epmc_url(query=EPMC_QUERY):
-    return query_url(
-        "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+def openalex_page(issn, start, end, *, page=None):
+    data = fetch_json(oa_url(issn, start, end, page=page))
+    raw = data["results"]
+    total = data["meta"]["count"]
+    records = {}
+    for item in raw:
+        doi = identifier(item.get("doi"))
+        if not doi or doi in records:
+            continue
+        source = (item.get("primary_location") or {}).get("source") or {}
+        issns = set(source.get("issn") or ())
+        if source.get("issn_l"):
+            issns.add(source["issn_l"])
+        if issns and issn not in issns:
+            continue
+        records[doi] = item
+    return records, len(raw), total
+
+
+def epmc_url(query=EPMC_QUERY, *, cursor="*"):
+    params = dict(
         query=query,
         format="json",
         resultType="core",
         pageSize=300,
     )
+    if cursor != "*":
+        params["cursorMark"] = cursor
+    return query_url(
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+        **params,
+    )
 
 
 def europe_pmc(query=EPMC_QUERY):
-    data = fetch_json(epmc_url(query))
-    if data.get("errCode") or data.get("request", {}).get("queryString") != query:
-        raise ValueError("Europe PMC rejected or changed the query.")
-    raw = data["resultList"]["result"]
-    records = {identifier(x["doi"]): x for x in raw if x.get("doi")}
-    if len(raw) != data["hitCount"] or len(records) != sum(bool(x.get("doi")) for x in raw):
-        raise ValueError("Europe PMC result count or DOI uniqueness check failed.")
+    records = {}
+    cursor = "*"
+    while True:
+        data = fetch_json(epmc_url(query, cursor=cursor))
+        returned = " ".join((data.get("request", {}).get("queryString") or "").split())
+        if data.get("errCode") or returned != " ".join(query.split()):
+            raise ValueError("Europe PMC rejected or changed the query.")
+        raw = data["resultList"]["result"]
+        for item in raw:
+            doi = identifier(item.get("doi"))
+            if doi and doi not in records:
+                records[doi] = item
+        next_cursor = data.get("nextCursorMark")
+        if not raw or len(raw) < 300 or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
     return records
 
 
@@ -349,7 +426,8 @@ def cities_feed():
 
 
 def parts_date(work, field):
-    parts = work.get(field, {}).get("date-parts", [[]])[0]
+    date_parts = (work.get(field) or {}).get("date-parts") or [[]]
+    parts = date_parts[0] if date_parts else []
     if len(parts) == 3:
         year, month, day = parts
         try:
@@ -361,11 +439,12 @@ def parts_date(work, field):
 
 def cr_paper(doi, work):
     names = [" ".join(filter(None, (author.get("given"), author.get("family"))))
-             or author.get("name", "") for author in work.get("author", [])]
+             or author.get("name", "") for author in (work.get("author") or ()) if isinstance(author, dict)]
     abstract = plain(work.get("abstract"))
     online = parts_date(work, "published-online")
     issue = parts_date(work, "published-print")
-    print_parts = work.get("published-print", {}).get("date-parts", [[]])[0]
+    print_list = (work.get("published-print") or {}).get("date-parts") or [[]]
+    print_parts = print_list[0] if print_list else []
     issue_period = ""
     if len(print_parts) == 2:
         try:
@@ -374,11 +453,11 @@ def cr_paper(doi, work):
             pass
     indexed = parts_date(work, "published") if not (online or issue) else ""
     return normalize_paper(Paper(
-        doi, plain(next(iter(work.get("title", [])), "")), ", ".join(filter(None, names)),
+        doi, plain(next(iter(work.get("title") or ()), "")), ", ".join(filter(None, names)),
         abstract=abstract, abstract_source="Crossref" if abstract else "",
         publisher_url=work.get("URL") or "", identity_source="Crossref",
-        registry_date=work.get("created", {}).get("date-time", "")[:10],
-        pii=next(iter(work.get("alternative-id", [])), "").upper(),
+        registry_date=((work.get("created") or {}).get("date-time") or "")[:10],
+        pii=next(iter(work.get("alternative-id") or ()), "").upper(),
         online_date=online, online_source="Crossref 在线发表日" if online else "",
         issue_date=issue, issue_source="Crossref 印刷发表日" if issue else "",
         issue_period=issue_period,
@@ -391,11 +470,14 @@ def cr_paper(doi, work):
 def oa_abstract(work):
     positions = {}
     for word, indexes in (work.get("abstract_inverted_index") or {}).items():
+        if not isinstance(word, str) or not isinstance(indexes, list):
+            continue
         for index in indexes:
-            positions.setdefault(index, []).append(word)
-    if not positions or set(positions) != set(range(len(positions))) or any(len(v) != 1 for v in positions.values()):
+            if isinstance(index, int) and index >= 0:
+                positions.setdefault(index, []).append(word)
+    if not positions or any(len(v) != 1 for v in positions.values()):
         return ""
-    return " ".join(positions[i][0] for i in range(len(positions)))
+    return " ".join(positions[i][0] for i in sorted(positions))
 
 
 def in_window(date, start=START, end=END):
@@ -506,7 +588,7 @@ def nature(cr, rss, oa, ep, stats, start=START, end=END):
         cw, aw, ew = cr.get(doi, {}), oa.get(doi, {}), ep.get(doi, {})
         paper = cr_paper(doi, cw)
         paper.title = paper.title or plain(ew.get("title")) or plain(aw.get("title")) or (official.title if official else "")
-        ep_types = set(ew.get("pubTypeList", {}).get("pubType", []))
+        ep_types = set((ew.get("pubTypeList") or {}).get("pubType") or ())
         if (
             cw.get("update-to")
             or NATURE_EXCLUDE.search(paper.title)
@@ -531,7 +613,10 @@ def nature(cr, rss, oa, ep, stats, start=START, end=END):
         if not (in_window(paper.date, start, end) or registry_candidate_in_window(paper, start, end)):
             continue
         if not paper.authors:
-            paper.authors = ", ".join(a.get("fullName", "") for a in ew.get("authorList", {}).get("author", []) if a.get("fullName"))
+            paper.authors = ", ".join(
+                a.get("fullName", "") for a in ((ew.get("authorList") or {}).get("author") or ())
+                if isinstance(a, dict) and a.get("fullName")
+            )
         if not paper.authors and official:
             paper.authors = official.authors
         if not paper.authors:
@@ -555,8 +640,12 @@ def nature(cr, rss, oa, ep, stats, start=START, end=END):
 
 
 def oa_authors(work):
-    return ", ".join(a.get("raw_author_name") or a["author"]["display_name"]
-                     for a in work.get("authorships", []))
+    names = (
+        a.get("raw_author_name") or (a.get("author") or {}).get("display_name") or ""
+        for a in (work.get("authorships") or ())
+        if isinstance(a, dict)
+    )
+    return ", ".join(filter(None, names))
 
 
 def cities(cr, oa, rss, stats):
@@ -650,7 +739,11 @@ def cities_secondary_check(dated, pending):
 
 
 def link(url, label):
-    if urlsplit(url).scheme not in {"https", "http"}:
+    try:
+        scheme = urlsplit(url).scheme
+    except ValueError:
+        scheme = ""
+    if scheme not in {"https", "http"}:
         return escape(label)
     return f'<a href="{escape(url, quote=True)}">{escape(label)}</a>'
 
@@ -819,7 +912,7 @@ thead{{background:#e4efea}}td:nth-child(2),td:nth-child(3),td:nth-child(4),td:nt
     return document
 
 
-def main(translate=False):
+def main():
     with ThreadPoolExecutor(max_workers=4) as pool:
         # Each service is queried serially. Independent services can run together.
         cr_jobs = pool.submit(lambda: (
@@ -899,16 +992,9 @@ def main(translate=False):
         "geog_details": geog_checks, "geog_skipped": geog_skipped, "geog_early": early_status,
         "output": str(output),
     }, ensure_ascii=False))
-    if translate:
-        from journal_translation import TranslationError, translate_report
-
-        try:
-            translate_report(output)
-        except TranslationError as error:
-            raise SystemExit(f"原文周报已输出至 {output}。翻译任务未完成：{error}") from None
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="采集四本期刊并生成样例周报。")
-    parser.add_argument("--translate", action="store_true", help="同时生成中英对照周报")
-    main(translate=parser.parse_args().translate)
+    parser.parse_args()
+    main()

@@ -1,6 +1,7 @@
 """Request pacing and persistent backoff shared by collectors."""
 
 import os
+import ssl
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -49,14 +50,15 @@ class Pacer:
         with self.db:
             self.db.execute("DELETE FROM source_retry WHERE name=?", (key,))
 
-    def before(self, host):
+    def before(self, host, *, pace=True):
         if until := self.until(f"host:{host}"):
             raise Deferred(until)
-        if self.last is not None:
-            remaining = self.gap - (self.tick() - self.last)
-            if remaining > 0:
-                self.wait(remaining)
-        self.last = self.tick()
+        if pace:
+            if self.last is not None:
+                remaining = self.gap - (self.tick() - self.last)
+                if remaining > 0:
+                    self.wait(remaining)
+            self.last = self.tick()
 
     def limited(self, host, error):
         headers = error.headers or {}
@@ -83,11 +85,11 @@ def activate(pacer):
 
 
 @contextmanager
-def request(url):
+def request(url, *, pace=True):
     host = urlsplit(url).hostname
     pacer = _CURRENT.get()
     if pacer is not None:
-        pacer.before(host)
+        pacer.before(host, pace=pace)
     try:
         yield
     except HTTPError as error:
@@ -104,3 +106,10 @@ def authorize_openalex(request):
     key = os.environ.get("OPENALEX_API_KEY", "").strip()
     if key and target.scheme == "https" and target.netloc == OPENALEX:
         request.add_unredirected_header("Authorization", f"Bearer {key}")
+
+
+def ssl_context():
+    """Return a default TLS context tolerant of legacy servers omitting close_notify."""
+    ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    return ctx

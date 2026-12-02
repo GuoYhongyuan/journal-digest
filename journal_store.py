@@ -42,6 +42,17 @@ def _aliases(paper):
 
 
 def setup_db(db):
+    _setup_v4(db)
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] < 5:
+            db.execute("CREATE INDEX IF NOT EXISTS runs_by_span ON runs(date_end,date_start)")
+            db.execute("PRAGMA user_version=5")
+
+
+def _setup_v4(db):
     _setup_v3(db)
     if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
         return
@@ -172,20 +183,40 @@ def save_health(db, started, begin, end, checks):
         """, (name, started, "" if error else started, begin, end, check.get("count", 0), error, coverage))
 
 
+def issue_date_source(name):
+    category = name.split(".", 1)[-1]
+    return category == "archive" or category.startswith("custom-")
+
+
+COVERAGE_POLICY = 3
+
+
+def needs_coverage_recheck(name, check):
+    return (issue_date_source(name) and not check.get("error") and check.get("coverage") == "window"
+            and check.get("policy", 1) < COVERAGE_POLICY)
+
+
 def source_coverage(name, check):
     mode = check.get("coverage", "window")
     category = name.split(".", 1)[-1]
     if category in {"rss", "cnki_rss", "crossref_created"} or name == "cities.crossref":
         return "snapshot"
-    if check.get("policy", 1) < 2 and (category == "archive" or category.startswith("custom-")):
+    if check.get("policy", 1) < COVERAGE_POLICY and issue_date_source(name):
         return "snapshot"
     return mode
 
 
 def source_health(db):
+    policies = dict(db.execute("""SELECT h.source, max(json_extract(j.value,'$.policy'))
+        FROM source_health h JOIN runs r ON r.started_at=h.started_at
+        JOIN json_each(r.checks) j ON j.key=h.source
+        WHERE h.coverage='window'
+          AND (h.source LIKE '%.archive' OR h.source LIKE '%.custom-%')
+        GROUP BY h.source"""))
     return {
         name: {"checked_at": started, "last_success": success, "begin": begin, "end": end,
-               "count": count, "error": error, "coverage": coverage}
+               "count": count, "error": error,
+               "coverage": source_coverage(name, {"coverage": coverage, "policy": policies.get(name) or 1})}
         for name, started, success, begin, end, count, error, coverage in db.execute(
             "SELECT source,started_at,last_success,date_start,date_end,records,error,coverage FROM source_health"
         )
@@ -281,14 +312,16 @@ def upsert(db, journal, paper, stamp, *, observed=True):
         merge(paper, from_row(raw, seen), prefer_other=last > stamp)
         aliases.update(row[0] for row in db.execute(
             "SELECT alias FROM paper_aliases WHERE journal=? AND record_key=?", (journal, key)))
-        if key != paper.key:
+    final_key = paper.key
+    for key, _, _, _ in related:
+        if key != final_key:
             db.execute("""INSERT OR IGNORE INTO feed_observations
                 SELECT journal,started_at,? FROM feed_observations WHERE journal=? AND record_key=?
-            """, (paper.key, journal, key))
+            """, (final_key, journal, key))
             db.execute("DELETE FROM feed_observations WHERE journal=? AND record_key=?", (journal, key))
             db.execute("""INSERT OR IGNORE INTO abstract_jobs
                 SELECT journal,?,queued_at,attempts,due_at FROM abstract_jobs WHERE journal=? AND record_key=?
-            """, (paper.key, journal, key))
+            """, (final_key, journal, key))
             db.execute("DELETE FROM abstract_jobs WHERE journal=? AND record_key=?", (journal, key))
             db.execute("DELETE FROM papers WHERE journal=? AND doi=?", (journal, key))
             db.execute("DELETE FROM paper_aliases WHERE journal=? AND record_key=?", (journal, key))
